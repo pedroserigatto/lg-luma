@@ -1,8 +1,12 @@
 //! Privileged, bounded TV operations. Shared with Luma for its already-root Home process.
-//! No SDL, image decoding, browser engine, or persistent daemon is needed by the helper.
+//! Only a configured button mapper runs a persistent helper child.
+pub mod capture;
 pub mod files;
 pub mod home;
 pub mod input;
+pub mod shortcut;
+#[cfg(unix)]
+pub mod shortcut_setting;
 pub mod system;
 pub mod uninstall;
 
@@ -21,13 +25,6 @@ pub fn valid_app_id(id: &str) -> bool {
         && id
             .split(['.', '_', '-'])
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
-}
-pub fn valid_background(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 32
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 pub fn accepted(reply: serde_json::Value) -> Result<serde_json::Value> {
     if reply

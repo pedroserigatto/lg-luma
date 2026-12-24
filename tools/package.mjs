@@ -2,11 +2,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { prepareWebosRuntime, verifyWebosSdl } from './webos-runtime.mjs';
-import { normalizeAndVerifyPackage } from './ipk.mjs';
+import { verifyWebosSdl } from './webos-runtime.mjs';
+import { normalizeAndVerifyPackage, validMesh } from './ipk.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
-const highResolution = process.argv.includes('--4k');
 const manifest = JSON.parse(await fs.readFile(path.join(root, 'appinfo.json'), 'utf8'));
 const project = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'));
 if (
@@ -20,18 +19,22 @@ if (
   );
 }
 const binary = path.join(root, 'target/armv7-unknown-linux-gnueabi/release/luma');
-const bytes = await fs.readFile(binary);
-if (
-  bytes.length < 52 ||
-  bytes.subarray(0, 4).toString('hex') !== '7f454c46' ||
-  bytes[4] !== 1 ||
-  bytes[5] !== 1 ||
-  bytes.readUInt16LE(18) !== 40 ||
-  (bytes.readUInt32LE(36) & 0x400) !== 0
-) {
-  throw new Error(
-    'Packaging requires a 32-bit little-endian ARM soft-float ELF from build-webos.sh.',
-  );
+// Early Home helper for the webOS 5/6 Home integration (src/bin/luma-early.rs).
+const earlyBinary = path.join(root, 'target/armv7-unknown-linux-gnueabi/release/luma-early');
+for (const file of [binary, earlyBinary]) {
+  const bytes = await fs.readFile(file);
+  if (
+    bytes.length < 52 ||
+    bytes.subarray(0, 4).toString('hex') !== '7f454c46' ||
+    bytes[4] !== 1 ||
+    bytes[5] !== 1 ||
+    bytes.readUInt16LE(18) !== 40 ||
+    (bytes.readUInt32LE(36) & 0x400) !== 0
+  ) {
+    throw new Error(
+      'Packaging requires a 32-bit little-endian ARM soft-float ELF from build-webos.sh.',
+    );
+  }
 }
 const out = path.join(root, '.build');
 const dist = path.join(root, 'dist');
@@ -57,13 +60,7 @@ for (const file of vectorManifest.assets) {
     throw new Error('Invalid native vector artwork path.');
   }
   const mesh = await fs.readFile(path.join(out, 'assets', file));
-  if (
-    mesh.length < 20 ||
-    mesh.subarray(0, 8).toString() !== 'LUMAVEC1' ||
-    mesh.readUInt32LE(16) === 0 ||
-    mesh.readUInt32LE(16) % 3 !== 0 ||
-    mesh.length !== 20 + mesh.readUInt32LE(16) * 36
-  ) {
+  if (!validMesh(mesh)) {
     throw new Error(`Invalid native vector geometry: ${file}`);
   }
 }
@@ -73,13 +70,26 @@ await fs.mkdir(stage, { recursive: true });
 await fs.mkdir(dist, { recursive: true });
 await fs.copyFile(binary, path.join(stage, manifest.main));
 await fs.chmod(path.join(stage, manifest.main), 0o755);
+await fs.copyFile(earlyBinary, path.join(stage, 'luma-early'));
+await fs.chmod(path.join(stage, 'luma-early'), 0o755);
 await fs.cp(path.join(out, 'assets'), path.join(stage, 'assets'), {
   recursive: true,
   filter: (source) =>
     path.basename(source) !== '.DS_Store' &&
+    !source.endsWith('.ai') &&
+    !/^font(?:-(?:cjk|kr)-(?:400|500))?\.ttf$/.test(path.basename(source)) &&
     // Protect direct packaging calls that reuse an older generated asset cache.
-    !['app-icons', 'icons.json', 'colors.json', 'splash'].includes(path.basename(source)) &&
-    (highResolution || !source.endsWith('@2x.jpg')) &&
+    ![
+      'app-icons',
+      'icons.json',
+      'colors.json',
+      'wallpaper-runtime',
+      'foregrounds',
+      'splash',
+      'splash.png',
+    ].includes(path.basename(source)) &&
+    (!['wallpapers', 'thumbnails'].includes(path.basename(path.dirname(source))) ||
+      /^midnight(?:-plain)?\.(?:jpg|glass\.png)$/.test(path.basename(source))) &&
     !(
       source.endsWith('.png') && ['logos', 'ui-icons'].includes(path.basename(path.dirname(source)))
     ),
@@ -90,13 +100,9 @@ await fs.copyFile(
   path.join(stage, 'app-icon-large.png'),
 );
 await fs.copyFile(path.join(root, 'tv/autostart.sh'), path.join(stage, 'autostart.sh'));
-// Splash images: one per background, plus splash.png (the default background) read by webOS.
-await fs.mkdir(path.join(stage, 'splash'), { recursive: true });
-for (const file of await fs.readdir(path.join(out, 'assets/splash')))
-  await fs.copyFile(path.join(out, 'assets/splash', file), path.join(stage, 'splash', file));
-await fs.copyFile(path.join(out, 'assets/splash/dunes.png'), path.join(stage, 'splash.png'));
+await fs.copyFile(path.join(out, 'assets/splash.png'), path.join(stage, 'splash.png'));
 await fs.chmod(path.join(stage, 'autostart.sh'), 0o755);
-for (const file of ['home.sh', 'luma-helper']) {
+for (const file of ['home.sh', 'luma-helper', 'home-filter.js']) {
   await fs.copyFile(
     path.join(
       root,
@@ -105,10 +111,11 @@ for (const file of ['home.sh', 'luma-helper']) {
     ),
     path.join(stage, file),
   );
-  await fs.chmod(path.join(stage, file), 0o755);
+  await fs.chmod(path.join(stage, file), file.endsWith('.js') ? 0o644 : 0o755);
 }
 await fs.copyFile(path.join(root, 'license'), path.join(stage, 'LICENSE'));
 await fs.copyFile(path.join(root, 'assets.md'), path.join(stage, 'ASSETS.md'));
+await fs.copyFile(path.join(root, 'assets/attributions.txt'), path.join(stage, 'ATTRIBUTIONS.txt'));
 await fs.mkdir(path.join(stage, 'lib'));
 async function copyLibrary(directory, name) {
   const library = await fs.readFile(path.join(directory, name));
@@ -135,8 +142,10 @@ if (process.env.WEBOS_NATIVE_LIBS) {
 }
 const sdlName = 'libSDL2-2.0.so.0';
 if (!(await fs.readdir(path.join(stage, 'lib'))).includes(sdlName)) {
-  const runtime = await prepareWebosRuntime();
-  await copyLibrary(path.join(runtime, 'lib'), sdlName);
+  await copyLibrary(path.join(root, '.build/native-overlay/lib'), sdlName);
+}
+if (!(await fs.readFile(path.join(stage, 'lib', sdlName))).includes('SDL_WEBOS_WINDOW_TYPE')) {
+  throw new Error('SDL-webOS must support overlay windows. Run pnpm build.');
 }
 await fs.cp(path.join(root, 'assets/licenses'), path.join(stage, 'licenses'), { recursive: true });
 await fs.writeFile(path.join(stage, 'appinfo.json'), `${JSON.stringify(manifest, null, 2)}\n`);

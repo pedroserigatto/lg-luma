@@ -68,6 +68,9 @@ fn api_readings_and_conditions_cover_invalid_data_and_night() {
     for (code, day, icon) in [
         (0, false, "moon"),
         (0, true, "sun"),
+        (1, false, "partly-cloudy-night"),
+        (2, false, "partly-cloudy-night"),
+        (2, true, "partly-cloudy"),
         (45, true, "fog"),
         (56, true, "drizzle"),
         (81, true, "rain"),
@@ -84,6 +87,56 @@ fn api_readings_and_conditions_cover_invalid_data_and_night() {
             icon
         );
     }
+}
+
+#[test]
+fn extended_forecast_upgrades_a_fresh_cache_only_for_active_subscribers() {
+    let mut prefs = preferences();
+    let mut weather = Weather {
+        cache: Some(cache(1000)),
+        ..Default::default()
+    };
+    let source = luma_widget_runtime::Source {
+        code: include_str!("../skills/luma-widget/examples/adaptive-weather.lua").into(),
+        ..Default::default()
+    };
+    prefs.lua_widgets.insert(
+        0,
+        crate::widgets::Installed {
+            manifest: source.inspect().unwrap(),
+            source,
+            enabled: false,
+            position: Default::default(),
+            revision: "12345678".into(),
+        },
+    );
+    assert!(weather.sync(&prefs, true, 1001).0.is_none());
+    prefs.lua_widgets.get_mut(&0).unwrap().enabled = true;
+    assert!(weather.sync(&prefs, false, 1002).0.is_none());
+    let Some(Command::Extended { id, location }) = weather.sync(&prefs, true, 1003).0 else {
+        panic!()
+    };
+    assert!(
+        !weather
+            .accept_response(id + 1, &location.key(), Ok((reading(), json!({}))), 1004)
+            .0
+    );
+    assert!(weather.details.is_none());
+    assert!(
+        weather
+            .accept_response(
+                id,
+                &location.key(),
+                Ok((reading(), json!({"daily":[]}))),
+                1004
+            )
+            .0
+    );
+    assert!(weather.details.is_some());
+    assert!(weather.sync(&prefs, true, 1005).0.is_none());
+    prefs.lua_widgets.clear();
+    assert!(weather.sync(&prefs, true, 1006).0.is_none());
+    assert!(weather.details.is_none());
 }
 
 #[test]
@@ -114,6 +167,85 @@ fn no_requests_without_a_location_enabled_widget_and_visible_home() {
     assert!(weather.sync(&preferences, false, 1000).0.is_none());
     preferences.weather_location = None;
     assert!(weather.sync(&preferences, true, 1000).0.is_none());
+}
+
+#[test]
+fn hidden_weather_widgets_do_not_request_forecasts() {
+    let mut weather = Weather::default();
+    let mut preferences = preferences();
+    preferences.show_weather = false;
+    assert!(weather.sync(&preferences, true, 1000).0.is_none());
+    preferences.show_weather = true;
+    assert!(matches!(
+        weather.sync(&preferences, true, 1000).0,
+        Some(Command::Forecast { .. })
+    ));
+    preferences.show_weather = false;
+    assert!(weather.sync(&preferences, true, 1001).0.is_none());
+}
+
+#[test]
+fn cold_boot_retries_without_leaving_home_and_recovers_when_network_is_ready() {
+    let preferences = preferences();
+    let mut weather = Weather::default();
+    let Some(Command::Forecast { id, location }) = weather.sync(&preferences, true, 1000).0 else {
+        panic!()
+    };
+    weather.accept_forecast(id, &location.key(), Err("network not ready".into()), 1000);
+    assert!(weather.sync(&preferences, true, 1009).0.is_none());
+    let Some(Command::Forecast { id, location }) = weather.sync(&preferences, true, 1010).0 else {
+        panic!()
+    };
+    assert!(
+        weather.sync(&preferences, true, 1011).0.is_none(),
+        "Only one request may be in flight"
+    );
+    let (changed, persist) = weather.accept_forecast(id, &location.key(), Ok(reading()), 1012);
+    assert!(changed);
+    assert!(matches!(persist, Some(Command::Persist(_))));
+    assert_eq!(weather.reading(&place()), Some(reading()));
+    assert!(!weather.failed);
+    assert_eq!(weather.initial_failures, 0);
+    assert!(
+        weather
+            .sync(&preferences, true, 1012 + REFRESH_SECONDS - 1)
+            .0
+            .is_none()
+    );
+    assert!(
+        weather
+            .sync(&preferences, true, 1012 + REFRESH_SECONDS)
+            .0
+            .is_some()
+    );
+}
+
+#[test]
+fn initial_retry_backoff_is_bounded_and_resets_for_a_new_location() {
+    let mut preferences = preferences();
+    let mut weather = Weather::default();
+    let mut now = 1000;
+    for delay in [10, 20, 30, 60, 120, RETRY_SECONDS, RETRY_SECONDS] {
+        let Some(Command::Forecast { id, location }) = weather.sync(&preferences, true, now).0
+        else {
+            panic!()
+        };
+        weather.accept_forecast(id, &location.key(), Err("offline".into()), now);
+        assert!(
+            weather
+                .sync(&preferences, true, now + delay - 1)
+                .0
+                .is_none()
+        );
+        now += delay;
+    }
+    assert!(weather.sync(&preferences, false, now).0.is_none());
+    preferences.weather_location.as_mut().unwrap().latitude += 1.;
+    let Some(Command::Forecast { id, location }) = weather.sync(&preferences, true, now).0 else {
+        panic!()
+    };
+    weather.accept_forecast(id, &location.key(), Err("offline".into()), now);
+    assert_eq!(weather.next_fetch, now + 10);
 }
 
 #[test]
