@@ -5,11 +5,136 @@ use crate::{
     model::{InputMode, Preferences, demo_inventory},
     platform::normalize_inputs,
     renderer::Draw,
-    state::{Overlay, Subpage, Target, WIDGETS_SECTION},
+    state::{Overlay, Subpage, Target},
     view::input_status,
 };
 use serde_json::json;
 use std::time::{Duration, Instant};
+
+#[test]
+fn av_sources_are_discovered_alongside_hdmi_without_synthetic_ports() {
+    let inputs = normalize_inputs(&json!([
+        {"appId":"com.webos.app.hdmi1","id":"HDMI_1","port":1,"connected":true},
+        {"appId":"com.webos.app.externalinput.av1","id":"AV_1","port":"1","label":" PS2\n ","connected":true},
+        {"appId":"com.webos.app.externalinput.av2","id":"AV_2","port":2}
+    ]))
+    .unwrap();
+    assert_eq!(inputs.len(), 3);
+    assert_eq!(inputs[0].port, "HDMI 1");
+    assert_eq!(inputs[1].id, "com.webos.app.externalinput.av1");
+    assert_eq!(inputs[1].port, "AV 1");
+    assert_eq!(inputs[1].title, "PS2");
+    assert_eq!(inputs[2].port, "AV 2");
+    assert_eq!(inputs[2].title, "AV 2");
+    assert!(normalize_inputs(&json!([])).unwrap().is_empty());
+    assert!(normalize_inputs(&json!({"devices":[]})).is_err());
+}
+
+#[test]
+fn av_sources_reject_duplicates_conflicting_metadata_and_noncanonical_ids() {
+    let entries = [
+        json!({"appId":"com.webos.app.externalinput.av0"}),
+        json!({"appId":"com.webos.app.externalinput.av01"}),
+        json!({"appId":"com.webos.app.externalinput.av100"}),
+        json!({"appId":"com.webos.app.externalinput.av-1"}),
+        json!({"appId":"com.webos.app.externalinput.av1;bad"}),
+        json!({"appId":"com.webos.app.externalinput.av1.extra"}),
+        json!({"appId":"com.webos.app.externalinput.unknown"}),
+        json!({"appId":"com.webos.app.externalinput.av1","id":"HDMI_1"}),
+        json!({"appId":"com.webos.app.externalinput.av1","id":"AV_2"}),
+        json!({"appId":"com.webos.app.externalinput.av1","port":2}),
+        json!({"appId":"com.webos.app.externalinput.av1","port":null}),
+        json!({"id":"AV_1","port":1}),
+    ];
+    for entry in entries {
+        assert!(
+            normalize_inputs(&json!([entry])).unwrap().is_empty(),
+            "{entry}"
+        );
+    }
+    assert!(
+        normalize_inputs(&json!([
+            {"appId":"com.webos.app.externalinput.av1","connected":true},
+            {"appId":"com.webos.app.externalinput.av1","connected":false}
+        ]))
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn av_visibility_uses_connected_not_hdmi_status_fields() {
+    for connected in [Some(true), Some(false), None] {
+        let mut raw = json!({
+            "appId":"com.webos.app.externalinput.av1",
+            "hdmiPlugIn": connected != Some(true),
+            "hdmiSignalExist": false
+        });
+        if let Some(connected) = connected {
+            raw["connected"] = json!(connected);
+        }
+        let input = normalize_inputs(&json!([raw])).unwrap().remove(0);
+        assert_eq!(input.connected, connected);
+        assert_eq!(input.signal, None);
+        let mut preferences = Preferences::default();
+        assert_eq!(preferences.input_visible(&input), connected == Some(true));
+        preferences
+            .input_modes
+            .insert(input.id.clone(), InputMode::On);
+        assert!(preferences.input_visible(&input));
+        preferences
+            .input_modes
+            .insert(input.id.clone(), InputMode::Off);
+        assert!(!preferences.input_visible(&input));
+    }
+}
+
+#[test]
+fn av_inputs_reuse_names_icons_settings_and_launch_the_original_app_id() {
+    use crate::state::Effect;
+
+    let mut state = ready();
+    let id = "com.webos.app.externalinput.av1".to_string();
+    state.set_inputs(normalize_inputs(&json!([{"appId":id,"connected":true}])).unwrap());
+    state.open(2);
+    state.section = crate::state::INPUTS_SECTION;
+    state.focus = Target::InputMode(id.clone());
+    assert!(state.has_control(&state.focus));
+    state.activate();
+    assert_eq!(state.subpage, Some(Subpage::Input(id.clone())));
+    state.focus = Target::InputRename;
+    state.activate();
+    state.text("PS2");
+    assert_eq!(state.back(), vec![Effect::Save]);
+    assert_eq!(
+        state.preferences.input_title(&state.inventory.inputs[0]),
+        "PS2"
+    );
+    assert_eq!(
+        crate::view::input_icon(&state.inventory.inputs[0], Some("PS2")),
+        "playstation"
+    );
+    state.focus = Target::InputIcon;
+    state.activate();
+    assert_eq!(state.subpage, Some(Subpage::InputIcons(id.clone())));
+    let icon_index = crate::model::INPUT_ICONS
+        .iter()
+        .position(|(icon, _)| *icon == "console")
+        .unwrap();
+    state.focus = Target::Choice(icon_index + 1);
+    assert_eq!(state.activate(), vec![Effect::Save]);
+    assert_eq!(state.preferences.input_icon(&id), Some("console"));
+
+    let mut restored: Preferences =
+        serde_json::from_value(serde_json::to_value(&state.preferences).unwrap()).unwrap();
+    restored.sanitize();
+    assert_eq!(restored.input_names[&id], "PS2");
+    assert_eq!(restored.input_icon(&id), Some("console"));
+    state.open(0);
+    state.focus = Target::Input(id.clone());
+    assert!(state.has_control(&state.focus));
+    assert_eq!(state.activate(), vec![Effect::Launch(id)]);
+}
 
 #[test]
 fn signal_never_overrides_the_official_cable_state_or_auto_visibility() {
@@ -89,6 +214,7 @@ fn signal_never_overrides_the_official_cable_state_or_auto_visibility() {
 #[test]
 fn live_signal_keeps_card_geometry_names_apps_and_preferences() {
     let mut state = ready();
+    state.overlay = Some(crate::state::Overlay::Inputs);
     let id = state.inventory.inputs[0].id.clone();
     state.preferences.set_input_name(&id, "Mac");
     state.focus = Target::Input(id.clone());
@@ -111,11 +237,11 @@ fn live_signal_keeps_card_geometry_names_apps_and_preferences() {
         scene(&state)
             .draw
             .iter()
-            .any(|d| matches!(d, Draw::Text(t, ..) if t.ends_with("HDMI 1 · No signal")))
+            .any(|d| matches!(d, Draw::Text(t, ..) if t == "Mac"))
     );
     state.open(2);
-    state.section = WIDGETS_SECTION;
-    state.subpage = Some(Subpage::Inputs);
+    state.section = crate::state::INPUTS_SECTION;
+    state.subpage = None;
     inputs[0].signal = Some(true);
     state.set_inputs(inputs.clone());
     assert!(
@@ -137,6 +263,7 @@ fn live_signal_keeps_card_geometry_names_apps_and_preferences() {
 #[test]
 fn disconnect_reconciles_home_focus_and_preserves_visibility_overrides() {
     let mut state = ready();
+    state.overlay = Some(crate::state::Overlay::Inputs);
     let id = state.inventory.inputs[0].id.clone();
     state.focus = Target::Input(id.clone());
     let mut inputs = state.inventory.inputs.clone();
@@ -144,31 +271,19 @@ fn disconnect_reconciles_home_focus_and_preserves_visibility_overrides() {
     inputs[0].signal = Some(true);
     state.set_inputs(inputs.clone());
     assert_ne!(state.focus, Target::Input(id.clone()));
-    assert!(
-        !controls(&state)
-            .iter()
-            .any(|c| c.target == Target::Input(id.clone()))
-    );
+    assert!(!state.has_control(&Target::Input(id.clone())));
     state
         .preferences
         .input_modes
         .insert(id.clone(), InputMode::On);
-    assert!(
-        controls(&state)
-            .iter()
-            .any(|c| c.target == Target::Input(id.clone()))
-    );
+    assert!(state.has_control(&Target::Input(id.clone())));
     state
         .preferences
         .input_modes
         .insert(id.clone(), InputMode::Off);
     inputs[0].connected = Some(true);
     state.set_inputs(inputs);
-    assert!(
-        !controls(&state)
-            .iter()
-            .any(|c| c.target == Target::Input(id.clone()))
-    );
+    assert!(!state.has_control(&Target::Input(id.clone())));
 }
 
 #[test]
@@ -177,12 +292,8 @@ fn a_removed_port_restores_valid_input_settings_focus() {
         let mut state = ready();
         let id = state.inventory.inputs[0].id.clone();
         state.open(2);
-        state.section = WIDGETS_SECTION;
-        state.subpage = Some(if detail {
-            Subpage::Input(id.clone())
-        } else {
-            Subpage::Inputs
-        });
+        state.section = crate::state::INPUTS_SECTION;
+        state.subpage = detail.then(|| Subpage::Input(id.clone()));
         state.focus = if detail {
             Target::Choice(2)
         } else {
@@ -192,10 +303,10 @@ fn a_removed_port_restores_valid_input_settings_focus() {
         inputs.remove(0);
         let next = inputs[0].id.clone();
         state.set_inputs(inputs);
-        assert_eq!(state.subpage, Some(Subpage::Inputs));
+        assert_eq!(state.subpage, None);
         assert_eq!(state.focus, Target::InputMode(next));
         state.set_inputs(vec![]);
-        assert_eq!(state.focus, Target::Sidebar(WIDGETS_SECTION));
+        assert_eq!(state.focus, Target::Sidebar(crate::state::INPUTS_SECTION));
     }
 }
 
@@ -210,14 +321,9 @@ fn polling_only_runs_on_visible_focused_tv_input_screens_outside_interactions() 
     state.loading = true;
     assert!(!active(&state));
     state.loading = false;
-    state.overlay = Some(Overlay::Recents {
-        restore: Target::Nav(0),
-    });
+    state.overlay = Some(Overlay::Settings);
     assert!(!active(&state));
     state.overlay = None;
-    state.recents.visibility = 0.5;
-    assert!(!active(&state));
-    state.recents.visibility = 0.;
     state.moving = Some(state.inventory.apps[0].id.clone());
     assert!(!active(&state));
     state.moving = None;
@@ -225,15 +331,41 @@ fn polling_only_runs_on_visible_focused_tv_input_screens_outside_interactions() 
     assert!(!active(&state));
     state.pressed = None;
     state.open(1);
-    assert!(!active(&state));
+    assert!(active(&state));
     state.open(2);
-    assert!(!active(&state));
-    state.subpage = Some(Subpage::Inputs);
+    assert!(active(&state));
+    state.section = crate::state::INPUTS_SECTION;
     assert!(active(&state));
     state.subpage = Some(Subpage::Input(state.inventory.inputs[0].id.clone()));
     assert!(active(&state));
     state.subpage = Some(Subpage::Clock);
-    assert!(!active(&state));
+    assert!(active(&state));
+}
+
+#[test]
+fn transient_interactions_do_not_restart_the_polling_deadline() {
+    let now = Instant::now();
+    let mut refresh = Refresh::default();
+    assert!(!refresh.due(now, true));
+    assert!(!refresh.due(now + Duration::from_secs(1), false));
+    assert!(refresh.due(now + Duration::from_secs(2), true));
+}
+
+#[test]
+fn input_notifications_coalesce_and_wait_for_interactions_and_in_flight_reads() {
+    let now = Instant::now();
+    let mut refresh = Refresh::default();
+    for _ in 0..10 {
+        refresh.invalidate(now);
+    }
+    assert!(!refresh.due(now, false));
+    assert!(refresh.due(now, true));
+    refresh.invalidate(now);
+    assert!(!refresh.due(now, true));
+    refresh.completed(now, Ok(vec![])).unwrap();
+    assert!(!refresh.due(now, true));
+    refresh.invalidate(now);
+    assert!(refresh.due(now, true));
 }
 
 #[test]
@@ -280,6 +412,7 @@ fn snapshots_wait_for_release_and_yield_to_a_newer_full_inventory() {
 #[test]
 fn a_disconnect_snapshot_cannot_move_the_pressed_card_before_release() {
     let mut state = ready();
+    state.overlay = Some(crate::state::Overlay::Inputs);
     let id = state.inventory.inputs[0].id.clone();
     state.pressed = Some(Target::Input(id.clone()));
     let mut inputs = state.inventory.inputs.clone();
@@ -291,33 +424,25 @@ fn a_disconnect_snapshot_cannot_move_the_pressed_card_before_release() {
             .take_pending(crate::input_refresh_active(&state, true, true, true))
             .is_none()
     );
-    assert!(
-        controls(&state)
-            .iter()
-            .any(|c| c.target == Target::Input(id.clone()))
-    );
+    assert!(state.has_control(&Target::Input(id.clone())));
     state.pressed = None;
     state.set_inputs(
         refresh
             .take_pending(crate::input_refresh_active(&state, true, true, true))
             .unwrap(),
     );
-    assert!(
-        !controls(&state)
-            .iter()
-            .any(|c| c.target == Target::Input(id.clone()))
-    );
+    assert!(!state.has_control(&Target::Input(id.clone())));
 }
 
 #[test]
-fn hidden_screens_cancel_scheduled_reads_without_duplicating_in_flight_requests() {
+fn hidden_screens_pause_reads_without_losing_the_deadline_or_duplicating_requests() {
     let now = Instant::now();
     let mut refresh = Refresh::default();
     assert!(!refresh.due(now, false));
     assert!(!refresh.due(now + Duration::from_secs(10), true));
     assert!(!refresh.due(now + Duration::from_secs(11), false));
-    assert!(!refresh.due(now + Duration::from_secs(20), true));
-    assert!(refresh.due(now + Duration::from_secs(22), true));
+    assert!(refresh.due(now + Duration::from_secs(20), true));
+    assert!(!refresh.due(now + Duration::from_secs(22), true));
     assert!(!refresh.due(now + Duration::from_secs(30), false));
     assert!(!refresh.due(now + Duration::from_secs(40), true));
     refresh

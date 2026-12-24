@@ -41,7 +41,7 @@ jobs:
             await core.summary
               .addHeading(`Luma ${process.env.RELEASE_TAG}`)
               .addRaw(publish
-                ? 'Release authorized: this main commit merged Version Packages with a version increase. Publication waits for checks, all four smoke suites, and the verified ARM package.'
+                ? 'Release authorized: this main commit merged Version Packages with a version increase. Publication waits for checks, all smoke suites, and the verified ARM package.'
                 : 'Validation only: this run cannot publish. Merge the Version Packages PR to start the eligible main-commit release run.')
               .write();
             return publish;
@@ -69,12 +69,11 @@ jobs:
         with:
           key: desktop
       - name: Install desktop and asset dependencies
+        timeout-minutes: 10
         run: |
-          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          sudo apt-get "${apt_options[@]}" update
           # FontTools recommends large optional scientific Python packages. xauth is needed by xvfb-run.
-          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
-            libsdl2-dev pkg-config woff2 python3-fonttools libgl1-mesa-dri xvfb xauth
+          bash tools/ci-install-deps.sh \
+            libsdl2-dev pkg-config woff2 python3-fonttools libgl1-mesa-dri libegl1 libgles2 xvfb xauth
       - name: Check formatting
         run: pnpm format:check
       - name: Lint Rust and packaging tools
@@ -111,9 +110,15 @@ jobs:
           - suite: Mock weather
             script: tests/weather-smoke.mjs
             artifact: weather
+          - suite: Mock market quotes
+            script: tests/markets-smoke.mjs
+            artifact: markets
           - suite: Translations
             script: tests/translations-smoke.mjs
             artifact: translations
+          - suite: Startup and glass cache
+            script: tests/startup-smoke.mjs
+            artifact: startup
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -123,10 +128,11 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Install desktop rendering dependencies
+        timeout-minutes: 10
         run: |
-          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          sudo apt-get "${apt_options[@]}" update
-          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends libsdl2-2.0-0 libgl1-mesa-dri xvfb xauth
+          # SDL loads EGL/GLES dynamically for the GLES rendering scenario.
+          bash tools/ci-install-deps.sh \
+            libsdl2-2.0-0 libgl1-mesa-dri libegl1 libgles2 xvfb xauth
       - uses: actions/download-artifact@v8
         with:
           name: smoke-inputs
@@ -170,9 +176,8 @@ jobs:
         with:
           key: webos-${{ hashFiles('tools/build-webos.sh', 'tools/setup-webos-sdk.mjs', 'tools/webos-runtime.mjs') }}
       - name: Install cross-build dependencies
-        run: |
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends pkg-config
+        timeout-minutes: 10
+        run: bash tools/ci-install-deps.sh pkg-config
       - uses: actions/download-artifact@v8
         with:
           name: smoke-inputs
@@ -196,6 +201,7 @@ jobs:
             dist/*.ipk
             dist/sha256sums
             dist/repo.json
+            dist/com.ecklf.luma.manifest.json
             dist/description.html
             dist/app-icon-large.png
   build:
@@ -261,7 +267,7 @@ jobs:
             fi
           fi
 
-          files=(release/*.ipk release/sha256sums release/repo.json release/description.html release/app-icon-large.png)
+          files=(release/*.ipk release/sha256sums release/repo.json release/com.ecklf.luma.manifest.json release/description.html release/app-icon-large.png)
           if [ "$state" = true ]; then
             gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
             gh release edit "$RELEASE_TAG" --draft=false

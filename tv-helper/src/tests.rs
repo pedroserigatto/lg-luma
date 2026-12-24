@@ -11,6 +11,11 @@ use std::{
 };
 const DIR: &str = "/media/developer/apps/usr/palm/applications/com.ecklf.luma";
 const EXE: &str = "/usr/bin/com.webos.app.home";
+const FILTER_SOURCE: &str = include_str!("../../tv/home-filter.js");
+// A child inherits open flock descriptors until exec, even with CLOEXEC. Keep
+// process launches out of shortcut fixtures that release and reacquire locks.
+pub(crate) static PROCESS_SPAWN: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 struct Fixture {
     root: PathBuf,
     calls: RefCell<Vec<String>>,
@@ -24,6 +29,12 @@ struct Fixture {
     pauses: Cell<usize>,
     fail_unmount: Cell<bool>,
     stuck: Cell<bool>,
+    /// LG's com.webos.surfacemanager.keyFilters chain in com.webos.service.config.
+    filters: RefCell<Vec<Value>>,
+    /// general/lastInputApp in com.webos.settingsservice.
+    last_input_app: RefCell<String>,
+    fail_config: Cell<bool>,
+    fail_ls_control: Cell<bool>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -53,6 +64,13 @@ impl Fixture {
             pauses: Cell::new(0),
             fail_unmount: Cell::new(false),
             stuck: Cell::new(false),
+            filters: RefCell::new(vec![
+                json!({"handler":"handleScreenSaver","file":"/usr/lib/qt5/qml/KeyFilters/systemUi.js"}),
+                json!({"handler":"handleSystemKeys","file":"/usr/lib/qt5/qml/KeyFilters/systemUi.js"}),
+            ]),
+            last_input_app: RefCell::new("com.webos.app.livetv".into()),
+            fail_config: Cell::new(false),
+            fail_ls_control: Cell::new(false),
         };
         for dir in [
             "/var/lib/luma-home/app",
@@ -74,11 +92,15 @@ impl Fixture {
         f.put_json(&format!("{DIR}/appinfo.json"),json!({"id":APP,"type":"native","main":"luma","icon":"app-icon.png","largeIcon":"app-icon-large.png","supportGIP":true}));
         f.put(&format!("{DIR}/luma"), b"native-luma");
         f.put(&format!("{DIR}/luma-helper"), b"native-helper");
+        f.put(&format!("{DIR}/luma-early"), b"native-early");
+        f.put(&format!("{DIR}/home-filter.js"), FILTER_SOURCE.as_bytes());
+        f.put(&format!("{DIR}/home.sh"), b"#!/bin/sh\n");
+        f.put_json(
+            "/var/lib/eim/lastinput",
+            json!({"type":"DTV","appId":"com.webos.app.livetv","physicalLastSourceId":"DTV","physicalLastSourceAppId":"com.webos.app.livetv"}),
+        );
         f.put(&format!("{DIR}/home.sh"), b"#!/bin/sh\n");
         f.put(&format!("{DIR}/splash.png"), b"default");
-        for name in ["dunes", "forest", "prism"] {
-            f.put(&format!("{DIR}/splash/{name}.png"), name.as_bytes());
-        }
         f
     }
     fn p(&self, path: &str) -> PathBuf {
@@ -195,6 +217,18 @@ impl System for Fixture {
             self.unmount(args.last().unwrap());
             return Ok(ok(json!({})));
         }
+        if program == "/bin/sh" || program == "/usr/sbin/ls-control" {
+            let fail = program == "/usr/sbin/ls-control" && self.fail_ls_control.get();
+            return Ok(Output {
+                stdout: vec![],
+                stderr: if fail {
+                    b"ls-control failed".to_vec()
+                } else {
+                    vec![]
+                },
+                success: !fail,
+            });
+        }
         if program != "/usr/bin/luna-send" {
             panic!("Unexpected system command: {program}");
         }
@@ -238,11 +272,40 @@ impl System for Fixture {
                 )?;
                 json!({"returnValue":true,"appInfo":app})
             }
+            "getConfigs" if self.fail_config.get() => {
+                json!({"returnValue":false,"errorText":"config service unavailable"})
+            }
+            "getConfigs" => {
+                json!({"returnValue":true,"configs":{"com.webos.surfacemanager.keyFilters":*self.filters.borrow()}})
+            }
+            "setConfigs" => {
+                *self.filters.borrow_mut() =
+                    payload["configs"]["com.webos.surfacemanager.keyFilters"]
+                        .as_array()
+                        .unwrap()
+                        .clone();
+                json!({"returnValue":true})
+            }
+            "getSystemSettings" => {
+                json!({"returnValue":true,"settings":{"lastInputApp":*self.last_input_app.borrow()}})
+            }
+            "setSystemSettings" => {
+                *self.last_input_app.borrow_mut() =
+                    payload["settings"]["lastInputApp"].as_str().unwrap().into();
+                json!({"returnValue":true})
+            }
             "blockSystemApp" | "releaseBlockSystemApp" | "addDevice" | "deleteDevice" => {
                 json!({"returnValue":true})
             }
             _ => panic!("Unexpected Luna method: {method}"),
         };
+        if args[0] == "-t" {
+            return Ok(Output {
+                stdout: vec![],
+                stderr: format!("timingServiceResponse: {reply}\n").into_bytes(),
+                success: true,
+            });
+        }
         Ok(ok(reply))
     }
 }
@@ -259,7 +322,11 @@ fn stock(id: &str) -> Value {
 
 #[test]
 fn home_methods_reject_unknown_firmware_or_lifecycle() {
-    for release in ["Rockhopper release 5.6.2", "Rockhopper release 6.5.0"] {
+    for release in [
+        "Rockhopper release 5.6.2",
+        "Rockhopper release 6.5.0",
+        "Rockhopper release 9.2.4-48 (ombre-okapi)",
+    ] {
         assert_eq!(
             home::method(release, &stock(home::HOME), home::HOME).unwrap(),
             "executable"
@@ -271,9 +338,13 @@ fn home_methods_reject_unknown_firmware_or_lifecycle() {
             "manifest"
         );
     }
-    for release in ["Rockhopper release 4.10.2", "Rockhopper release 9.2.0"] {
+    for release in ["Rockhopper release 4.10.2", "Rockhopper release 7.3.0"] {
         assert!(home::method(release, &stock(home::HOME), home::HOME).is_err());
     }
+    // webOS 24 has the executable method only, so it still needs a native Home.
+    let mut bad24 = stock(home::HOME);
+    bad24["nativeLifeCycleInterfaceVersion"] = json!(1);
+    assert!(home::method("release 9.2.4-48", &bad24, home::HOME).is_err());
     let mut bad = stock(home::HOME);
     bad["nativeLifeCycleInterfaceVersion"] = json!(1);
     assert!(home::method("release 5.6.2", &bad, home::HOME).is_err());
@@ -463,6 +534,37 @@ fn old_configuration_without_method_or_target_is_readable() {
     assert_eq!(c.extra["futureFlag"], 42);
 }
 #[test]
+#[cfg(unix)]
+fn manifest_takeover_preserves_public_modes_under_updater_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    // umask is process-wide. Run only this fixture in a child with the
+    // self-updater's mask so other tests can create files concurrently.
+    const CHILD: &str = "LUMA_TEST_HOME_UMASK";
+    if std::env::var_os(CHILD).is_none() {
+        let _exclusive = PROCESS_SPAWN.write().unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "umask 077\nexec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let f = Fixture::new();
+    f.put("/etc/starfish-release", b"Rockhopper release 10.3.1");
+    let stage = f.p("/var/lib/luma-home/app");
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    home::dispatch(&f, "enable", Some(DIR), None).unwrap();
+    let modes = ["appinfo.json", ".luma-home", "splash.png"].map(|name| mode(&stage.join(name)));
+    assert_eq!(modes, [0o644; 3]);
+    assert_eq!(mode(&stage), 0o755);
+    assert_eq!(mode(&f.p("/var/lib/luma-home/state.json")), 0o600);
+}
+
+#[test]
 fn manifest_takeover_rereads_staged_metadata_and_restores_the_stock_manifest() {
     let f = Fixture::new();
     f.put("/etc/starfish-release", b"Rockhopper release 11.2.0");
@@ -476,6 +578,19 @@ fn manifest_takeover_rereads_staged_metadata_and_restores_the_stock_manifest() {
         system::json(&f, "/usr/palm/applications/com.webos.app.home/appinfo.json").unwrap()["main"],
         format!("file://{EXE}")
     );
+}
+#[test]
+fn staged_home_manifest_drops_the_lifecycle_v2_key() {
+    let f = Fixture::new();
+    f.put("/etc/starfish-release", b"Rockhopper release 10.3.1");
+    let mut manifest = system::json(&f, format!("{DIR}/appinfo.json")).unwrap();
+    manifest["nativeLifeCycleInterfaceVersion"] = json!(2);
+    f.put_json(&format!("{DIR}/appinfo.json"), manifest);
+    home::dispatch(&f, "enable", Some(DIR), None).unwrap();
+    let staged =
+        system::json(&f, "/usr/palm/applications/com.webos.app.home/appinfo.json").unwrap();
+    assert_eq!(staged["main"], "luma");
+    assert!(staged.get("nativeLifeCycleInterfaceVersion").is_none());
 }
 #[test]
 fn release_is_attempted_even_when_the_block_request_times_out() {
@@ -641,21 +756,21 @@ fn invalid_ids_and_unrelated_manifests_cannot_select_private_artwork() {
 }
 
 #[test]
-fn splash_updates_tile_and_only_the_enabled_own_manifest_stage() {
+fn static_splash_ignores_wallpaper_and_legacy_splash_preferences() {
     let f = Fixture::new();
     f.put_json(
-        "/var/lib/luma-home/state.json",
-        json!({"enabled":true,"method":"manifest","appDir":DIR}),
+        &format!("/media/developer/{APP}/preferences.json"),
+        json!({"background":"prism","splash_background":"forest"}),
     );
     f.put("/var/lib/luma-home/app/splash.png", b"old");
-    files::sync_splash(&f, Path::new(DIR), "forest").unwrap();
-    assert_eq!(f.read(&format!("{DIR}/splash.png")), b"forest");
-    assert_eq!(f.read("/var/lib/luma-home/app/splash.png"), b"forest");
+    files::stage_splash(&f, Path::new(DIR)).unwrap();
+    assert_eq!(f.read(&format!("{DIR}/splash.png")), b"default");
+    assert_eq!(f.read("/var/lib/luma-home/app/splash.png"), b"default");
     let before = fs::metadata(f.p(&format!("{DIR}/splash.png")))
         .unwrap()
         .modified()
         .unwrap();
-    files::sync_splash(&f, Path::new(DIR), "forest").unwrap();
+    files::stage_splash(&f, Path::new(DIR)).unwrap();
     assert_eq!(
         fs::metadata(f.p(&format!("{DIR}/splash.png")))
             .unwrap()
@@ -665,27 +780,13 @@ fn splash_updates_tile_and_only_the_enabled_own_manifest_stage() {
     );
 }
 #[test]
-fn executable_other_or_disabled_stages_are_never_written() {
-    for c in [
-        json!({"enabled":true,"method":"executable","appDir":DIR}),
-        json!({"enabled":false,"appDir":DIR}),
-        json!({"enabled":true,"appDir":"/other/install"}),
-    ] {
-        let f = Fixture::new();
-        f.put_json("/var/lib/luma-home/state.json", c);
-        f.put("/var/lib/luma-home/app/splash.png", b"old");
-        files::sync_splash(&f, Path::new(DIR), "prism").unwrap();
-        assert_eq!(f.read("/var/lib/luma-home/app/splash.png"), b"old");
-    }
-}
-#[test]
-fn missing_or_invalid_splash_sources_preserve_previous_images() {
+fn missing_or_invalid_static_splash_sources_preserve_staged_image() {
     let f = Fixture::new();
-    for background in ["../forest", "bad/name", "missing"] {
-        assert!(files::sync_splash(&f, Path::new(DIR), background).is_err());
-        assert_eq!(f.read(&format!("{DIR}/splash.png")), b"default");
-    }
-    assert!(files::sync_splash(&f, Path::new("/tmp/com.ecklf.luma"), "forest").is_err());
+    f.put("/var/lib/luma-home/app/splash.png", b"old");
+    assert!(files::stage_splash(&f, Path::new("/tmp/com.ecklf.luma")).is_err());
+    fs::remove_file(f.p(&format!("{DIR}/splash.png"))).unwrap();
+    assert!(files::stage_splash(&f, Path::new(DIR)).is_err());
+    assert_eq!(f.read("/var/lib/luma-home/app/splash.png"), b"old");
 }
 #[test]
 fn failed_atomic_write_cleans_its_private_temporary_file() {
@@ -701,24 +802,24 @@ fn failed_atomic_write_cleans_its_private_temporary_file() {
     }));
 }
 #[test]
-fn stage_uses_persistent_selection_and_retains_manual_background_over_rotation() {
+fn stage_uses_static_splash_without_per_wallpaper_images() {
     let f = Fixture::new();
     f.put_json(
         &format!("/media/developer/{APP}/preferences.json"),
         json!({"background":"prism","splash_background":"forest"}),
     );
     files::stage_splash(&f, Path::new(DIR)).unwrap();
-    assert_eq!(f.read("/var/lib/luma-home/app/splash.png"), b"forest");
+    assert_eq!(f.read("/var/lib/luma-home/app/splash.png"), b"default");
 }
 #[test]
-fn null_manual_selection_falls_back_to_saved_background() {
+fn null_legacy_splash_selection_does_not_change_static_splash() {
     let f = Fixture::new();
     f.put_json(
         &format!("/media/developer/{APP}/preferences.json"),
         json!({"background":"prism","splash_background":null}),
     );
     files::stage_splash(&f, Path::new(DIR)).unwrap();
-    assert_eq!(f.read("/var/lib/luma-home/app/splash.png"), b"prism");
+    assert_eq!(f.read("/var/lib/luma-home/app/splash.png"), b"default");
 }
 #[test]
 fn malformed_missing_and_unavailable_preferences_use_package_splash() {
@@ -734,10 +835,7 @@ fn malformed_missing_and_unavailable_preferences_use_package_splash() {
             preferences,
         );
         files::stage_splash(&f, Path::new(DIR)).unwrap();
-        assert!(matches!(
-            f.read("/var/lib/luma-home/app/splash.png").as_slice(),
-            b"dunes" | b"default"
-        ));
+        assert_eq!(f.read("/var/lib/luma-home/app/splash.png"), b"default");
     }
 }
 #[test]
@@ -750,7 +848,7 @@ fn symlink_storage_directories_are_not_used_as_root_preferences() {
         json!({"background":"forest"}),
     );
     files::stage_splash(&f, Path::new(DIR)).unwrap();
-    assert_eq!(f.read("/var/lib/luma-home/app/splash.png"), b"forest");
+    assert_eq!(f.read("/var/lib/luma-home/app/splash.png"), b"default");
 }
 
 #[test]
@@ -796,6 +894,7 @@ fn uninstall_protects_system_apps_and_does_not_spawn_when_denied() {
         APP,
         "com.webos.app.home",
         "org.webosbrew.hbchannel",
+        "org.webosbrew.homechooser",
         "bad/id",
         "",
     ] {
@@ -843,6 +942,7 @@ fn root_mutations_reject_non_root_callers() {
 }
 #[test]
 fn process_runner_enforces_combined_output_and_deadline() {
+    let _exclusive = PROCESS_SPAWN.write().unwrap();
     let out = system::run_bounded(
         "/bin/sh",
         &["-c".into(), "printf good; printf error >&2".into()],
@@ -911,7 +1011,7 @@ fn accepted_close_waits_boundedly_and_a_close_race_can_succeed() {
     home::dispatch(&f, "enable", Some(DIR), None).unwrap();
 }
 #[test]
-fn developer_and_production_splash_precedence_matches_native_storage() {
+fn developer_and_production_staging_use_their_own_static_splash() {
     let f = Fixture::new();
     f.put_json(
         &format!("/media/developer/{APP}/preferences.json"),
@@ -922,14 +1022,21 @@ fn developer_and_production_splash_precedence_matches_native_storage() {
         json!({"background":"prism"}),
     );
     files::stage_splash(&f, Path::new(DIR)).unwrap();
-    assert_eq!(f.read("/var/lib/luma-home/app/splash.png"), b"forest");
+    assert_eq!(f.read("/var/lib/luma-home/app/splash.png"), b"default");
     let production = format!("/media/cryptofs/apps/usr/palm/applications/{APP}");
-    f.put(&format!("{production}/splash/prism.png"), b"prism");
+    f.put_json(
+        &format!("{production}/appinfo.json"),
+        json!({"id":APP,"type":"native","main":"luma"}),
+    );
+    f.put(&format!("{production}/splash.png"), b"production-logo");
     files::stage_splash(&f, Path::new(&production)).unwrap();
-    assert_eq!(f.read("/var/lib/luma-home/app/splash.png"), b"prism");
+    assert_eq!(
+        f.read("/var/lib/luma-home/app/splash.png"),
+        b"production-logo"
+    );
 }
 #[test]
-fn persistent_preferences_win_over_package_local_migration_and_active_stages_refresh() {
+fn active_home_stages_refresh_static_splash_from_package_not_preferences() {
     let f = Fixture::new();
     f.put("/etc/starfish-release", b"Rockhopper release 11.2.0");
     f.put_json(
@@ -943,15 +1050,1161 @@ fn persistent_preferences_win_over_package_local_migration_and_active_stages_ref
     home::dispatch(&f, "enable", Some(DIR), None).unwrap();
     assert_eq!(
         f.read("/usr/palm/applications/com.webos.app.home/splash.png"),
-        b"forest"
+        b"default"
     );
     f.put_json(
         &format!("/media/developer/{APP}/preferences.json"),
         json!({"background":"prism"}),
     );
+    f.put(&format!("{DIR}/splash.png"), b"updated-logo");
     home::dispatch(&f, "apply", None, None).unwrap();
     assert_eq!(
         f.read("/usr/palm/applications/com.webos.app.home/splash.png"),
-        b"prism"
+        b"updated-logo"
     );
+}
+const LS2_SERVICE: &str = "/var/luna-service2/services.d/com.webos.service.lumahome.service";
+fn ours(f: &Fixture) -> usize {
+    f.filters
+        .borrow()
+        .iter()
+        .filter(|e| e["file"] == home::FILTER)
+        .count()
+}
+#[test]
+fn the_early_helper_is_a_dynamic_ls2_service_only_the_key_filter_may_call() {
+    let files = home::early_files();
+    let ls2 = "/var/luna-service2";
+    let name = home::EARLY;
+    assert_eq!(
+        files.keys().cloned().collect::<Vec<_>>(),
+        vec![
+            format!("{ls2}/api-permissions.d/{name}.json"),
+            format!("{ls2}/manifests.d/{name}.json"),
+            format!("{ls2}/roles.d/{name}.json"),
+            format!("{ls2}/services.d/{name}.service"),
+        ]
+    );
+    assert_eq!(
+        files[&format!("{ls2}/services.d/{name}.service")],
+        format!("[D-BUS Service]\nName={name}\nExec=/var/lib/luma-home/luma-early\nType=dynamic\n")
+    );
+    let role: Value = serde_json::from_str(&files[&format!("{ls2}/roles.d/{name}.json")]).unwrap();
+    // Not under /media/developer: ls-hubd would treat it as a developer-mode service.
+    assert_eq!(role["exeName"], "/var/lib/luma-home/luma-early");
+    assert_eq!(role["allowedNames"], json!([name]));
+    assert_eq!(
+        role["permissions"],
+        json!([{"service":name,"inbound":["com.webos.starfish.keyfilters"],"outbound":[]}])
+    );
+    // "all" is the only API group LG grants the key filter.
+    let api: Value =
+        serde_json::from_str(&files[&format!("{ls2}/api-permissions.d/{name}.json")]).unwrap();
+    assert_eq!(api, json!({"all":[format!("{name}/prepare")]}));
+    let manifest: Value =
+        serde_json::from_str(&files[&format!("{ls2}/manifests.d/{name}.json")]).unwrap();
+    // ls-hubd ignores the whole manifest unless its version is x.y.z.
+    let version = manifest["version"].as_str().unwrap();
+    assert_eq!(version.split('.').count(), 3);
+    assert!(version.split('.').all(|p| p.parse::<u32>().is_ok()));
+    let mut listed: Vec<String> = ["serviceFiles", "roleFiles", "apiPermissionFiles"]
+        .iter()
+        .flat_map(|k| manifest[*k].as_array().unwrap().clone())
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    listed.sort();
+    let mut expected: Vec<String> = files
+        .keys()
+        .filter(|f| !f.contains("/manifests.d/"))
+        .cloned()
+        .collect();
+    expected.sort();
+    assert_eq!(listed, expected);
+}
+#[test]
+fn the_key_filter_is_appended_once_to_lg_filter_chain_and_removed_again() {
+    let ours = json!({"file":home::FILTER,"handler":"lumaHomeKey"});
+    let lg = vec![
+        json!({"file":"/usr/lib/qml/filters/screensaver.js","handler":"handleScreenSaver"}),
+        json!({"file":"/usr/lib/qml/filters/magic.js","handler":"handleMagic"}),
+    ];
+    let with = [lg.clone(), vec![ours.clone()]].concat();
+    assert_eq!(home::key_filters(&lg, true), with);
+    assert_eq!(home::key_filters(&with, true), with);
+    assert_eq!(
+        home::key_filters(&[vec![ours.clone()], lg.clone()].concat(), false),
+        lg
+    );
+}
+#[test]
+fn enable_installs_the_early_start_and_disable_removes_it_again() {
+    let f = Fixture::new();
+    home::dispatch(&f, "enable", Some(DIR), None).unwrap();
+    assert_eq!(f.read("/var/lib/luma-home/luma-early"), b"native-early");
+    assert!(system::exists(&f, LS2_SERVICE));
+    assert_eq!(ours(&f), 1);
+    assert!(
+        f.calls()
+            .iter()
+            .any(|c| c.contains("ls-control scan-volatile-dirs"))
+    );
+    assert!(!system::exists(&f, "/var/lib/luma-home/home.cjs"));
+    let filter = String::from_utf8(f.read(home::FILTER)).unwrap();
+    assert!(filter.contains("var lumaHomeTarget = 'com.webos.app.home';"));
+    assert!(filter.contains("var lumaHomeInputOverride = false;"));
+    assert!(!system::exists(&f, "/var/lib/luma-home/boot-logo.png"));
+    let status = home::dispatch(&f, "status", None, None).unwrap();
+    assert_eq!(status["earlyStart"], true);
+    assert_eq!(status["startupHome"], false);
+    home::dispatch(&f, "disable", None, None).unwrap();
+    assert!(!system::exists(&f, LS2_SERVICE));
+    assert!(!system::exists(&f, "/var/lib/luma-home/luma-early"));
+    assert_eq!(ours(&f), 0);
+    assert_eq!(f.filters.borrow().len(), 2);
+}
+#[test]
+fn a_failed_early_install_still_leaves_luma_as_home() {
+    let f = Fixture::new();
+    f.fail_ls_control.set(true);
+    home::dispatch(&f, "enable", Some(DIR), None).unwrap();
+    assert!(home::load(&f).unwrap().unwrap().enabled);
+    assert!(system::same_file(&f, EXE, format!("{DIR}/luma")));
+}
+#[test]
+fn disable_restores_lg_home_and_removes_the_hook_and_helper_even_when_ls2_cleanup_fails() {
+    let f = Fixture::new();
+    home::dispatch(&f, "enable", Some(DIR), None).unwrap();
+    f.fail_config.set(true);
+    f.fail_ls_control.set(true);
+    home::dispatch(&f, "disable", None, None).unwrap();
+    assert_eq!(f.read(EXE), b"stock-com.webos.app.home");
+    assert!(!system::exists(
+        &f,
+        "/var/lib/webosbrew/init.d/64-luma-home"
+    ));
+    assert!(!system::exists(&f, "/var/lib/luma-home/luma-early"));
+    for file in home::early_files().keys() {
+        assert!(!system::exists(&f, file));
+    }
+}
+#[test]
+fn a_boot_apply_opens_home_over_an_empty_screen_as_lastinput_no_longer_opens_live_tv() {
+    let f = Fixture::new();
+    *f.front.borrow_mut() = String::new();
+    let h = home::Home::new(&f, home::HOME).unwrap();
+    h.apply(&f.config("executable", home::HOME), false).unwrap();
+    assert_eq!(f.front.borrow().as_str(), home::HOME);
+    assert!(
+        f.calls()
+            .iter()
+            .any(|c| c == "/bin/sh /var/lib/luma-home/home.sh pin")
+    );
+}
+#[test]
+fn startup_home_pins_the_selected_target_and_off_restores_the_saved_input() {
+    for id in [home::HOME, home::FULL_HOME] {
+        let f = Fixture::new();
+        home::dispatch(&f, "enable", Some(DIR), Some(id)).unwrap();
+        *f.last_input_app.borrow_mut() = "com.webos.app.hdmi2".into();
+        home::dispatch(&f, "startup-home", Some("on"), None).unwrap();
+        let pinned = system::json(&f, "/var/lib/luma-home/lastinput").unwrap();
+        assert_eq!(pinned["physicalLastSourceAppId"], id);
+        assert_eq!(pinned["appId"], "com.webos.app.livetv");
+        let filter = String::from_utf8(f.read(home::FILTER)).unwrap();
+        assert!(filter.contains("var lumaHomeInputOverride = true;"));
+        assert!(filter.contains(&format!("var lumaHomeTarget = '{id}';")));
+        assert!(
+            f.calls()
+                .iter()
+                .any(|c| c == "/bin/sh /var/lib/luma-home/home.sh pin")
+        );
+        assert_eq!(
+            home::dispatch(&f, "status", None, None).unwrap()["startupHome"],
+            true
+        );
+        // What bootd and Back/Exit see while the policy is on.
+        f.put_json(
+            "/var/lib/eim/lastinput",
+            json!({"appId":"com.webos.app.livetv","physicalLastSourceAppId":id}),
+        );
+        *f.last_input_app.borrow_mut() = id.into();
+        home::dispatch(&f, "startup-home", Some("off"), None).unwrap();
+        let restored = system::json(&f, "/var/lib/eim/lastinput").unwrap();
+        assert_eq!(restored["physicalLastSourceAppId"], "com.webos.app.livetv");
+        assert_eq!(*f.last_input_app.borrow(), "com.webos.app.hdmi2");
+        for file in ["startup-home", "input-policy.json", "lastinput"] {
+            assert!(!system::exists(&f, format!("/var/lib/luma-home/{file}")));
+        }
+        let filter = String::from_utf8(f.read(home::FILTER)).unwrap();
+        assert!(filter.contains("var lumaHomeInputOverride = false;"));
+        assert_eq!(ours(&f), 1);
+    }
+}
+#[test]
+fn startup_home_requires_executable_takeover_and_a_real_tv_input() {
+    let f = Fixture::new();
+    assert!(home::dispatch(&f, "startup-home", Some("on"), None).is_err());
+    home::dispatch(&f, "enable", Some(DIR), None).unwrap();
+    assert!(home::dispatch(&f, "startup-home", Some("maybe"), None).is_err());
+    *f.last_input_app.borrow_mut() = "youtube.leanback.v4".into();
+    let error = home::dispatch(&f, "startup-home", Some("on"), None).unwrap_err();
+    assert!(error.contains("Select a TV input"));
+    assert!(!system::exists(&f, "/var/lib/luma-home/startup-home"));
+}
+#[test]
+fn reinstall_removes_legacy_boot_overlay_files_and_preserves_input_policy() {
+    let f = Fixture::new();
+    home::dispatch(&f, "enable", Some(DIR), None).unwrap();
+    home::dispatch(&f, "startup-home", Some("on"), None).unwrap();
+    f.put("/var/lib/luma-home/boot-logo.png", b"legacy-logo");
+    f.put("/var/lib/luma-home/no-loading-screen", b"off\n");
+    f.put(home::FILTER, b"var lumaHomeLoadingScreen = true;");
+    home::dispatch(&f, "enable", Some(DIR), None).unwrap();
+    let filter = String::from_utf8(f.read(home::FILTER)).unwrap();
+    assert!(filter.contains("var lumaHomeInputOverride = true;"));
+    assert!(!filter.contains("lumaHomeLoadingScreen"));
+    assert!(!filter.contains("createQmlObject"));
+    assert!(!system::exists(&f, "/var/lib/luma-home/boot-logo.png"));
+    assert!(!system::exists(&f, "/var/lib/luma-home/no-loading-screen"));
+    assert_eq!(ours(&f), 1);
+    let status = home::dispatch(&f, "status", None, None).unwrap();
+    assert_eq!(status["earlyStart"], true);
+    assert_eq!(status["startupHome"], true);
+    assert!(status.get("loadingScreen").is_none());
+    assert!(home::dispatch(&f, "loading-screen", Some("on"), None).is_err());
+    home::dispatch(&f, "startup-home", Some("off"), None).unwrap();
+    assert!(
+        String::from_utf8(f.read(home::FILTER))
+            .unwrap()
+            .contains("var lumaHomeInputOverride = false;")
+    );
+}
+#[test]
+fn restoration_parses_arbitrary_json_and_restores_only_while_owned() {
+    for input in ["com.webos.app.hdmi2", "com.webos.app.livetv"] {
+        for pretty in [false, true] {
+            let f = Fixture::new();
+            let pinned = json!({"appId":input,"physicalLastSourceAppId":home::HOME});
+            let text = if pretty {
+                serde_json::to_vec_pretty(&pinned).unwrap()
+            } else {
+                serde_json::to_vec(&pinned).unwrap()
+            };
+            f.put("/var/lib/eim/lastinput", &text);
+            f.put("/var/lib/luma-home/lastinput", &text);
+            f.put("/var/lib/luma-home/startup-home", b"enabled\n");
+            f.put_json(
+                "/var/lib/luma-home/input-policy.json",
+                json!({"lastinput":{"physicalLastSourceAppId":input},"lastInputApp":input}),
+            );
+            *f.last_input_app.borrow_mut() = home::HOME.into();
+            let h = home::Home::new(&f, home::HOME).unwrap();
+            h.restore_input_policy().unwrap();
+            let file = system::json(&f, "/var/lib/eim/lastinput").unwrap();
+            assert_eq!(file["physicalLastSourceAppId"], input);
+            assert_eq!(*f.last_input_app.borrow(), input);
+            assert!(!system::exists(&f, "/var/lib/luma-home/input-policy.json"));
+            // An intentional change by the owner or another integration wins.
+            f.put("/var/lib/luma-home/lastinput", &text);
+            f.put_json(
+                "/var/lib/eim/lastinput",
+                json!({"appId":input,"physicalLastSourceAppId":"com.webos.app.hdmi3"}),
+            );
+            *f.last_input_app.borrow_mut() = "com.webos.app.hdmi3".into();
+            h.restore_input_policy().unwrap();
+            assert_eq!(*f.last_input_app.borrow(), "com.webos.app.hdmi3");
+            assert_eq!(
+                system::json(&f, "/var/lib/eim/lastinput").unwrap()["physicalLastSourceAppId"],
+                "com.webos.app.hdmi3"
+            );
+        }
+    }
+}
+#[test]
+fn input_restoration_failure_still_detaches_home_so_recovery_can_be_retried() {
+    let f = Fixture::new();
+    home::dispatch(&f, "enable", Some(DIR), None).unwrap();
+    // Recovery data without any input to return to.
+    f.put_json(
+        "/var/lib/eim/lastinput",
+        json!({"appId":"youtube.leanback.v4","physicalLastSourceAppId":home::HOME}),
+    );
+    f.put_json("/var/lib/luma-home/lastinput", json!({}));
+    let error = home::dispatch(&f, "disable", None, None).unwrap_err();
+    assert!(error.contains("previous TV input"));
+    assert_eq!(f.read(EXE), b"stock-com.webos.app.home");
+    assert!(system::exists(&f, "/var/lib/luma-home/lastinput"));
+}
+#[test]
+fn installed_filter_templates_are_strict() {
+    let installed = home::filter_source(FILTER_SOURCE, home::FULL_HOME, true).unwrap();
+    assert!(installed.contains("var lumaHomeTarget = 'com.webos.app.fullhome';"));
+    assert!(installed.contains("var lumaHomeInputOverride = true;"));
+    assert!(home::filter_source("var other = 1;", home::HOME, false).is_err());
+    assert!(home::filter_source(FILTER_SOURCE, "com.webos.app.livetv", false).is_err());
+    for id in [
+        "com.webos.app.livetv",
+        "com.webos.app.hdmi1",
+        "com.webos.app.externalinput.av1",
+    ] {
+        assert!(home::valid_input(id), "{id}");
+    }
+    for id in [
+        "com.webos.app.home",
+        "com.webos.app.hdmi",
+        "com.webos.app.externalinput.",
+        "youtube.leanback.v4",
+        "com.webos.app.hdmi1;reboot",
+    ] {
+        assert!(!home::valid_input(id), "{id}");
+    }
+}
+
+fn remote_event(ms: i32, kind: u16, code: u16, value: i32) -> [u8; 16] {
+    let mut event = [0; 16];
+    event[..4].copy_from_slice(&(ms / 1000).to_le_bytes());
+    event[4..8].copy_from_slice(&(ms % 1000 * 1000).to_le_bytes());
+    event[8..10].copy_from_slice(&kind.to_le_bytes());
+    event[10..12].copy_from_slice(&code.to_le_bytes());
+    event[12..].copy_from_slice(&value.to_le_bytes());
+    event
+}
+
+fn listen_blue(f: &Fixture) -> std::io::Result<()> {
+    shortcut::listen(
+        f,
+        shortcut::Shortcut::parse("hold", "blue").unwrap(),
+        |_| panic!("hold must not grab"),
+        |notice| {
+            if notice == shortcut::Notice::Launch {
+                let _ = shortcut::launch(f);
+            }
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn shortcut_launches_only_on_a_complete_hold_and_recovers_from_service_failures() {
+    let f = Fixture::new();
+    f.put(
+        "/sys/class/input/event7/device/name",
+        b"LGE M-RCU - Builtin [0]\n",
+    );
+    f.reply("launch", Ok(json!({"returnValue":false})));
+    f.reply("launch", Err("deadline exceeded".into()));
+    let mut events = vec![
+        remote_event(0, 1, 401, 0),
+        remote_event(10, 1, 401, 1),
+        remote_event(1009, 1, 401, 0),
+        remote_event(1200, 1, 398, 1),
+        remote_event(2500, 1, 398, 0),
+        remote_event(2700, 1, 401, 1),
+        remote_event(2900, 0, 3, 0),
+        remote_event(3000, 1, 401, 1),
+        remote_event(3100, 0, 0, 0),
+        remote_event(4200, 1, 401, 0),
+    ];
+    for ms in [4500, 6500, 8500] {
+        events.extend([
+            remote_event(ms, 1, 401, 1),
+            remote_event(ms + 800, 1, 401, 2),
+            remote_event(ms + 1000, 1, 401, 0),
+            remote_event(ms + 1100, 1, 401, 0),
+        ]);
+    }
+    f.put("/dev/input/event7", &events.concat());
+    assert_eq!(
+        listen_blue(&f).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(f.calls().len(), 3);
+    assert_eq!(*f.front.borrow(), APP);
+}
+
+#[test]
+fn shortcut_ignores_replay_nodes_and_discards_holds_on_disconnect() {
+    let f = Fixture::new();
+    assert!(shortcut::run(&f, "hold", "home").is_err());
+    f.uid.set(1000);
+    assert!(shortcut::run(&f, "hold", "blue").is_err());
+    f.uid.set(0);
+    f.put(
+        "/sys/class/input/event1/device/name",
+        b"LGE M-RCU - Builtin [1]",
+    );
+    assert_eq!(
+        listen_blue(&f).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    f.put(
+        "/sys/class/input/event2/device/name",
+        b"LGE M-RCU - Builtin [0]",
+    );
+    f.put("/dev/input/event2", &remote_event(0, 1, 401, 1));
+    assert!(listen_blue(&f).is_err());
+    fs::remove_dir_all(f.p("/sys/class/input/event2")).unwrap();
+    f.put(
+        "/sys/class/input/event12/device/name",
+        b"LGE M-RCU - Builtin [0]",
+    );
+    f.put("/dev/input/event12", &remote_event(1500, 1, 401, 0));
+    assert_eq!(
+        listen_blue(&f).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    assert!(f.calls().is_empty());
+}
+
+fn evdev(f: &Fixture, number: u8, name: &str, events: &[[u8; 16]]) {
+    f.put(
+        &format!("/sys/class/input/event{number}/device/name"),
+        name.as_bytes(),
+    );
+    f.put(&format!("/dev/input/event{number}"), &events.concat());
+}
+
+#[test]
+fn shortcut_replaces_only_the_requested_button_on_bluetooth_or_ir() {
+    for (mode, source, release, output) in [
+        ("replace", "LGE M-RCU - Builtin [0]", "release 10.3.1", 1),
+        ("replace-ir", "LGE RCU", "release 6.5.3", 2),
+    ] {
+        let f = Fixture::new();
+        f.put("/etc/starfish-release", release.as_bytes());
+        evdev(&f, 1, "LGE M-RCU - Builtin [1]", &[]);
+        evdev(&f, 2, "LGE M-RCU - Builtin [2]", &[]);
+        let back = remote_event(1, 1, 412, 1);
+        let release = remote_event(5, 1, 412, 0);
+        let wheel = remote_event(6, 2, 8, -1);
+        let sync = remote_event(7, 0, 0, 0);
+        evdev(
+            &f,
+            8,
+            source,
+            &[
+                remote_event(0, 1, 1037, 1),
+                back,
+                remote_event(2, 1, 1037, 2),
+                remote_event(3, 1, 1037, 0),
+                release,
+                wheel,
+                sync,
+            ],
+        );
+        let mut grabs = 0;
+        let mut launches = 0;
+        let result = shortcut::listen(
+            &f,
+            shortcut::Shortcut::parse(mode, "netflix").unwrap(),
+            |_| {
+                grabs += 1;
+                Ok(())
+            },
+            |notice| {
+                if notice == shortcut::Notice::Launch {
+                    launches += 1;
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!((grabs, launches), (1, 1));
+        assert_eq!(
+            fs::read(f.p(&format!("/dev/input/event{output}"))).unwrap(),
+            [back, release, wheel, sync].concat()
+        );
+        assert_eq!(
+            fs::metadata(f.p(&format!("/dev/input/event{}", 3 - output)))
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+}
+
+#[test]
+fn shortcut_never_grabs_without_safe_replay_or_launches_after_a_refused_grab() {
+    let f = Fixture::new();
+    let mapping = shortcut::Shortcut::parse("replace", "prime").unwrap();
+    evdev(
+        &f,
+        0,
+        "LGE M-RCU - Builtin [0]",
+        &[remote_event(0, 1, 1038, 1)],
+    );
+    evdev(&f, 2, "LGE M-RCU - Builtin [2]", &[]);
+    f.put("/etc/starfish-release", b"release 10.3.1");
+    assert!(shortcut::listen(&f, mapping, |_| panic!("wrong replay node"), |_| panic!()).is_err());
+    evdev(&f, 1, "LGE M-RCU - Builtin [1]", &[]);
+    let busy = shortcut::listen(
+        &f,
+        mapping,
+        |_| Err(std::io::ErrorKind::ResourceBusy.into()),
+        |_| panic!(),
+    );
+    assert_eq!(busy.unwrap_err().kind(), std::io::ErrorKind::ResourceBusy);
+    assert!(shortcut::Shortcut::parse("replace", "power").is_err());
+    assert!(shortcut::Shortcut::parse("replace", "code_1040").is_err());
+    assert!(shortcut::Shortcut::parse("replace", "code-1040").is_err());
+    assert!(shortcut::Shortcut::parse("anything", "red").is_err());
+}
+
+#[test]
+fn shortcut_stops_forwarding_on_queue_overflow() {
+    let f = Fixture::new();
+    evdev(
+        &f,
+        0,
+        "LGE M-RCU - Builtin [0]",
+        &[remote_event(0, 0, 3, 0), remote_event(1, 1, 773, 1)],
+    );
+    evdev(&f, 1, "LGE M-RCU - Builtin [1]", &[]);
+    let result = shortcut::listen(
+        &f,
+        shortcut::Shortcut::parse("replace", "home").unwrap(),
+        |_| Ok(()),
+        |notice| {
+            assert_eq!(notice, shortcut::Notice::Ready);
+            Ok(())
+        },
+    );
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Other);
+}
+
+#[test]
+fn shortcut_keeps_forwarding_while_luna_is_stalled_and_stops_if_worker_exits() {
+    let f = Fixture::new();
+    let back = remote_event(7, 1, 412, 1);
+    evdev(
+        &f,
+        0,
+        "LGE M-RCU - Builtin [0]",
+        &[remote_event(0, 1, 773, 1), back],
+    );
+    evdev(&f, 1, "LGE M-RCU - Builtin [1]", &[]);
+    let pending = std::sync::atomic::AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let listen = || {
+        shortcut::listen(
+            &f,
+            shortcut::Shortcut::parse("replace", "home").unwrap(),
+            |_| Ok(()),
+            |event| shortcut::enqueue(&tx, &pending, event),
+        )
+    };
+    assert_eq!(
+        listen().unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        fs::read(f.p("/dev/input/event1")).unwrap(),
+        [back, remote_event(0, 1, 412, 0), remote_event(0, 0, 0, 0)].concat()
+    );
+    drop(rx);
+    assert_eq!(listen().unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+#[test]
+fn shortcut_releases_forwarded_volume_on_disconnect_and_overflow() {
+    for overflow in [false, true] {
+        let f = Fixture::new();
+        let press = remote_event(7, 1, 115, 1);
+        let mut events = vec![press];
+        if overflow {
+            events.push(remote_event(8, 0, 3, 0));
+        }
+        evdev(&f, 0, "LGE M-RCU - Builtin [0]", &events);
+        evdev(&f, 1, "LGE M-RCU - Builtin [1]", &[]);
+        assert!(
+            shortcut::listen(
+                &f,
+                shortcut::Shortcut::parse("replace", "home").unwrap(),
+                |_| Ok(()),
+                |_| Ok(())
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read(f.p("/dev/input/event1")).unwrap(),
+            [press, remote_event(0, 1, 115, 0), remote_event(0, 0, 0, 0)].concat()
+        );
+    }
+}
+
+#[test]
+fn shortcut_coalesces_presses_until_the_worker_finishes() {
+    use shortcut::Notice::Launch;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let pending = AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::sync_channel(2);
+    shortcut::enqueue(&tx, &pending, Launch).unwrap();
+    shortcut::enqueue(&tx, &pending, Launch).unwrap();
+    assert_eq!(rx.try_recv().unwrap(), Launch);
+    shortcut::enqueue(&tx, &pending, Launch).unwrap();
+    assert!(rx.try_recv().is_err());
+    pending.store(false, Ordering::Relaxed);
+    shortcut::enqueue(&tx, &pending, Launch).unwrap();
+    assert_eq!(rx.try_recv().unwrap(), Launch);
+}
+
+#[test]
+fn shortcut_flushes_the_last_release_when_the_remote_disconnects_before_sync() {
+    let f = Fixture::new();
+    let events = [
+        remote_event(7, 1, 115, 1),
+        remote_event(8, 0, 0, 0),
+        remote_event(9, 1, 115, 0),
+    ];
+    evdev(&f, 0, "LGE M-RCU - Builtin [0]", &events);
+    evdev(&f, 1, "LGE M-RCU - Builtin [1]", &[]);
+    assert!(
+        shortcut::listen(
+            &f,
+            shortcut::Shortcut::parse("replace", "home").unwrap(),
+            |_| Ok(()),
+            |_| Ok(())
+        )
+        .is_err()
+    );
+    let mut expected = events.concat();
+    expected.extend([0; 16]);
+    assert_eq!(fs::read(f.p("/dev/input/event1")).unwrap(), expected);
+}
+
+#[test]
+fn shortcut_accepts_every_shared_button_and_reads_both_devices() {
+    for (_, name) in magic_mapper_webos::core::BUTTONS {
+        shortcut::Shortcut::parse("replace-both", name).unwrap();
+    }
+    let f = Fixture::new();
+    evdev(
+        &f,
+        0,
+        "LGE M-RCU - Builtin [0]",
+        &[remote_event(0, 1, 1083, 1), remote_event(2, 1, 1083, 0)],
+    );
+    evdev(&f, 1, "LGE M-RCU - Builtin [1]", &[]);
+    evdev(
+        &f,
+        2,
+        "LGE RCU",
+        &[remote_event(1, 1, 1083, 1), remote_event(3, 1, 1083, 0)],
+    );
+    let mut presses = 0;
+    let mut grabs = 0;
+    let result = shortcut::listen(
+        &f,
+        shortcut::Shortcut::parse("replace-both", "search").unwrap(),
+        |_| {
+            grabs += 1;
+            Ok(())
+        },
+        |event| {
+            if event == shortcut::Notice::Launch {
+                presses += 1;
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(
+        result.unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!((grabs, presses), (2, 2));
+}
+
+#[test]
+fn shortcut_launch_uses_timing_mode_on_webos_10_and_newer() {
+    for (major, flag) in [(6, "-n"), (10, "-t"), (11, "-t")] {
+        let f = Fixture::new();
+        f.put(
+            "/etc/starfish-release",
+            format!("Rockhopper release {major}.3.1").as_bytes(),
+        );
+        shortcut::launch(&f).unwrap();
+        let calls = f.calls();
+        let probe = if major == 10 { 2 } else { 0 };
+        assert_eq!(calls.len(), 1 + probe);
+        if major == 10 {
+            assert!(
+                calls[0].ends_with("luna://com.webos.applicationManager/getForegroundAppInfo {}")
+            );
+            assert!(calls[1].ends_with("luna://com.webos.applicationManager/running {}"));
+        }
+        assert!(
+            calls[probe].starts_with(&format!("/usr/bin/luna-send {flag} 1 ")),
+            "{calls:?}"
+        );
+        assert!(calls[probe].ends_with(&format!(
+            "luna://com.webos.applicationManager/launch {}",
+            json!({"id":APP})
+        )));
+    }
+}
+
+#[test]
+fn shortcut_cancellation_releases_the_held_key_before_processing_more_input() {
+    use std::sync::atomic::AtomicBool;
+    let f = Fixture::new();
+    let stop = AtomicBool::new(false);
+    let press = remote_event(1, 1, 115, 1);
+    evdev(
+        &f,
+        0,
+        "LGE M-RCU - Builtin [0]",
+        &[
+            press,
+            remote_event(2, 1, 773, 1),
+            remote_event(3, 1, 114, 1),
+        ],
+    );
+    evdev(&f, 1, "LGE M-RCU - Builtin [1]", &[]);
+    shortcut::listen_until(
+        &f,
+        shortcut::Shortcut::parse("replace", "home").unwrap(),
+        |_| Ok(()),
+        |notice| {
+            if notice == shortcut::Notice::Launch {
+                stop.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        },
+        &stop,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(
+        f.read("/dev/input/event1"),
+        [press, remote_event(0, 1, 115, 0), remote_event(0, 0, 0, 0)].concat()
+    );
+}
+
+#[test]
+fn shortcut_retries_ir_during_continuous_bluetooth_input() {
+    use std::sync::atomic::AtomicBool;
+    let f = Fixture::new();
+    let stop = AtomicBool::new(false);
+    evdev(
+        &f,
+        0,
+        "LGE M-RCU - Builtin [0]",
+        &[remote_event(0, 2, 8, 1); 8],
+    );
+    evdev(&f, 1, "LGE M-RCU - Builtin [1]", &[]);
+    let mut grabs = 0;
+    let result = shortcut::listen_until(
+        &f,
+        shortcut::Shortcut::parse("replace-both", "home").unwrap(),
+        |_| {
+            grabs += 1;
+            // The IR receiver is still busy on the first retry.
+            if grabs == 2 {
+                return Err(std::io::ErrorKind::ResourceBusy.into());
+            }
+            Ok(())
+        },
+        |notice| {
+            match notice {
+                shortcut::Notice::Ready => evdev(&f, 2, "LGE RCU", &[remote_event(1, 1, 773, 1)]),
+                shortcut::Notice::Launch => stop.store(true, Ordering::Relaxed),
+            }
+            Ok(())
+        },
+        &stop,
+        Duration::ZERO,
+    );
+    assert_eq!(grabs, 3);
+    assert!(stop.load(Ordering::Relaxed));
+    result.unwrap();
+}
+
+#[cfg(all(unix, feature = "webos"))]
+#[test]
+fn shortcut_signals_release_forwarded_keys() {
+    // Installing signal handlers and requesting shutdown affect the whole process.
+    const CHILD: &str = "LUMA_SHORTCUT_TEST_SIGNAL";
+    let Ok(signal) = std::env::var(CHILD) else {
+        let _exclusive = PROCESS_SPAWN.write().unwrap();
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::shortcut_signals_release_forwarded_keys"])
+                .env(CHILD, signal.to_string())
+                .status()
+                .unwrap();
+            assert!(status.success(), "signal {signal}: {status}");
+        }
+        return;
+    };
+    let signal = signal.parse::<i32>().unwrap();
+    assert!(matches!(
+        signal,
+        libc::SIGINT | libc::SIGTERM | libc::SIGHUP
+    ));
+    shortcut::install_stop_handlers().unwrap();
+    let f = Fixture::new();
+    let press = remote_event(1, 1, 115, 1);
+    evdev(
+        &f,
+        0,
+        "LGE M-RCU - Builtin [0]",
+        &[press, remote_event(2, 1, 773, 1)],
+    );
+    evdev(&f, 1, "LGE M-RCU - Builtin [1]", &[]);
+    shortcut::listen(
+        &f,
+        shortcut::Shortcut::parse("replace", "home").unwrap(),
+        |_| Ok(()),
+        |notice| {
+            if notice == shortcut::Notice::Launch {
+                // SAFETY: this test process installed its handler for the selected signal.
+                assert_eq!(unsafe { libc::raise(signal) }, 0);
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        f.read("/dev/input/event1"),
+        [press, remote_event(0, 1, 115, 0), remote_event(0, 0, 0, 0)].concat()
+    );
+}
+
+#[test]
+fn shortcut_guards_only_a_young_luma_and_never_retries_launch() {
+    for (uptime, first, second, launches) in [
+        ("3.15", "mapper", "mapper", 1),
+        ("3.15", "mapper", "other", 0),
+        ("3.15", APP, APP, 0),
+        ("3.15", "mapper", "", 0),
+        ("4.00", "mapper", "other", 1),
+    ] {
+        let f = Fixture::new();
+        f.put("/etc/starfish-release", b"Rockhopper release 10.3.1");
+        f.put("/proc/uptime", uptime.as_bytes());
+        f.put(
+            "/proc/42/stat",
+            format!("42 (Luma ) test) S {}0 1234", "0 ".repeat(18)).as_bytes(),
+        );
+        f.reply(
+            "running",
+            Ok(json!({"running":[{"id":APP,"processid":"42"}]})),
+        );
+        *f.front.borrow_mut() = second.to_owned();
+        for app in [first, second] {
+            f.reply(
+                "getForegroundAppInfo",
+                if app.is_empty() {
+                    Err("deadline".into())
+                } else {
+                    Ok(json!({"appId":app}))
+                },
+            );
+        }
+        let result = shortcut::launch(&f);
+        assert_eq!(result.is_ok(), !second.is_empty());
+        assert_eq!(
+            f.calls().iter().filter(|s| s.contains("/launch ")).count(),
+            launches
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shortcut_setting_waits_for_a_short_press_on_the_same_remote() {
+    let f = Fixture::new();
+    evdev(&f, 1, "LGE M-RCU - Builtin [1]", &[]);
+    evdev(
+        &f,
+        0,
+        "LGE M-RCU - Builtin [0]",
+        &[
+            remote_event(0, 1, 398, 0),
+            remote_event(1, 1, 398, 1),
+            remote_event(999, 1, 398, 2),
+            remote_event(1002, 1, 398, 0),
+            remote_event(1003, 1, 398, 1),
+            remote_event(1004, 1, 398, 0),
+            remote_event(1005, 1, 398, 1),
+        ],
+    );
+    let mut launches = 0;
+    let mut key = shortcut::Shortcut::parse("replace-both", "red").unwrap();
+    key.short_only = true;
+    let result = shortcut::listen(
+        &f,
+        key,
+        |_| Ok(()),
+        |event| {
+            if event == shortcut::Notice::Launch {
+                launches += 1
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(
+        result.unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(launches, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn shortcut_setting_refuses_unowned_hooks_and_legacy_readers() {
+    let _no_spawn = PROCESS_SPAWN.read().unwrap();
+    let f = Fixture::new();
+    let select = |s| shortcut_setting::setting(&f, s);
+    f.uid.set(1);
+    assert!(select("blue").is_err());
+    f.uid.set(0);
+    for s in ["back", "red;echo", "", "conflict", "off extra"] {
+        assert!(select(s).is_err());
+    }
+    let hook = "/var/lib/webosbrew/init.d/66-luma-shortcut";
+    f.put(hook, b"foreign");
+    assert_eq!(select("off").unwrap()["button"], "blocked");
+    assert_eq!(f.read(hook), b"foreign");
+    fs::remove_file(f.p(hook)).unwrap();
+    f.put(
+        "/proc/45/cmdline",
+        b"/usr/bin/python3\0/home/root/magic_mapper.py\0",
+    );
+    assert_eq!(select("red").unwrap()["button"], "blocked");
+    assert!(f.calls().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn shortcut_legacy_pause_preserves_native_and_requires_reboot() {
+    let _no_spawn = PROCESS_SPAWN.read().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let action = |s| {
+        shortcut_setting::setting(&f, s).unwrap()["button"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let startup = "/var/lib/webosbrew/init.d/start_magic_mapper";
+    let input = "/var/lib/webosbrew/init.d/inputhook";
+    let native = "/var/lib/webosbrew/init.d/z-magic-mapper";
+    let boot = "/proc/sys/kernel/random/boot_id";
+    let python=b"#!/bin/bash\n  nohup /usr/bin/python3 -u /home/root/magic_mapper.py > /tmp/magic_mapper.log 2>&1 &\n";
+    let hook = br#"#!/bin/sh
+output=$(luna-send -n 1 "luna://org.webosbrew.inputhook.service/start" '{}')
+"#;
+    f.put(boot, b"boot-1");
+    assert_eq!(action("diagnose"), "clear");
+    let process = "/proc/123/cmdline";
+    for cmd in [
+        b"vi\0/home/root/magic_mapper.py\0".as_slice(),
+        b"python3\0other.py\0/home/root/magic_mapper.py\0",
+        b"python3\0-c\0managed_mapper.py\0",
+    ] {
+        f.put(process, cmd);
+        assert_eq!(action("diagnose"), "clear");
+    }
+    for cmd in [
+        b"/usr/bin/python3\0-u\0/home/root/magic_mapper.py\0".as_slice(),
+        b"python3\0-u\0managed_mapper.py\0",
+        b"/opt/bin/python3.11\0./managed_mapper.py\0",
+    ] {
+        f.put(process, cmd);
+        assert_eq!(action("diagnose"), "live-python");
+    }
+    assert_eq!(action("status"), "blocked");
+    f.put("/tmp/inputhook", b"");
+    assert_eq!(action("diagnose"), "live-both");
+    fs::remove_file(f.p(process)).unwrap();
+    assert_eq!(action("status"), "blocked");
+    assert_eq!(action("diagnose"), "live-inputhook");
+    fs::remove_file(f.p("/tmp/inputhook")).unwrap();
+    f.put(input, hook);
+    assert_eq!(action("diagnose"), "inputhook");
+    assert_eq!(action("status"), "blocked");
+    f.put(startup, python);
+    fs::set_permissions(f.p(startup), fs::Permissions::from_mode(0o751)).unwrap();
+    f.put(native, b"untouched");
+    assert_eq!(action("diagnose"), "both");
+    assert_eq!(action("pause-inputhook"), "both");
+    assert_eq!(action("pause-python"), "both");
+    assert!(shortcut_setting::setting(&f, "pause").is_err());
+    assert_eq!(f.read(input), hook);
+    assert_eq!(f.read(startup), python);
+    assert_eq!(action("pause-both"), "paused");
+    assert_eq!(action("pause-both"), "paused");
+    assert_eq!(action("diagnose"), "paused");
+    assert_eq!(action("restore"), "inuse");
+    assert_eq!(f.read(native), b"untouched");
+    fs::remove_file(f.p(native)).unwrap();
+    assert_eq!(action("status"), "blocked");
+    f.put(boot, b"boot-2");
+    assert_eq!(action("status"), "off");
+    f.put("/var/lib/webosbrew/luma-shortcut/button", b"red");
+    assert_eq!(action("restore"), "inuse");
+    fs::remove_file(f.p("/var/lib/webosbrew/luma-shortcut/button")).unwrap();
+    assert_eq!(action("diagnose"), "paused");
+    assert!(!f.p(input).exists() && !f.p(startup).exists());
+    f.put(input, b"unrelated");
+    assert_eq!(action("restore"), "blocked");
+    assert_eq!(f.read(input), b"unrelated");
+    assert!(!f.p(startup).exists());
+    fs::remove_file(f.p(input)).unwrap();
+    assert_eq!(action("restore"), "both");
+    assert_eq!(f.read(input), hook);
+    assert_eq!(f.read(startup), python);
+    assert_eq!(
+        fs::metadata(f.p(startup)).unwrap().permissions().mode() & 0o777,
+        0o751
+    );
+    assert!(f.calls().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn shortcut_legacy_refuses_foreign_symlinks_and_modified_backups() {
+    let _no_spawn = PROCESS_SPAWN.read().unwrap();
+    let f = Fixture::new();
+    let action = |s| {
+        shortcut_setting::setting(&f, s).unwrap()["button"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let old = "/var/lib/webosbrew/init.d/70-magic-mapper";
+    let other = "/var/lib/webosbrew/init.d/50-magic-mapper";
+    let data =
+        br#"APP_DIR=/media/developer/apps/usr/palm/applications/com.github.afonsojramos.magicmapper
+/usr/bin/python3 "$APP_DIR/runtime/mapperctl.py" start >/dev/null 2>&1
+"#;
+    f.put("/proc/sys/kernel/random/boot_id", b"now");
+    f.put(old, data);
+    assert_eq!(action("diagnose"), "python");
+    std::os::unix::fs::symlink(f.p(old), f.p(other)).unwrap();
+    assert_eq!(action("pause-python"), "blocked");
+    assert_eq!(f.read(old), data);
+    fs::remove_file(f.p(other)).unwrap();
+    f.put(other, b"echo magic_mapper.py");
+    assert_eq!(action("pause-python"), "blocked");
+    fs::remove_file(f.p(other)).unwrap();
+    assert_eq!(action("pause-python"), "paused");
+    f.put(
+        "/var/lib/webosbrew/luma-shortcut/paused/70-magic-mapper",
+        b"changed",
+    );
+    assert_eq!(action("restore"), "blocked");
+    assert!(!f.p(old).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn shortcut_legacy_distinguishes_python_from_native_at_the_same_path() {
+    let _no_spawn = PROCESS_SPAWN.read().unwrap();
+    let f = Fixture::new();
+    let action = |s| {
+        shortcut_setting::setting(&f, s).unwrap()["button"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let hook = "/var/lib/webosbrew/init.d/z-magic-mapper";
+    let dir = "/media/developer/apps/usr/palm/applications/com.github.afonsojramos.magicmapper";
+    f.put("/proc/sys/kernel/random/boot_id", b"now");
+    let python = format!(
+        r#"#!/bin/sh
+APP_DIR={dir}
+STATE_DIR=/var/lib/webosbrew/magic-mapper
+if [ ! -f "$APP_DIR/runtime/mapperctl.py" ]; then
+  rm -rf "$STATE_DIR"
+  rm -f "$0"
+  exit 0
+fi
+/bin/sh "$APP_DIR/runtime/mapperctl.sh" start >/dev/null 2>&1
+"#
+    );
+    f.put(hook, python.as_bytes());
+    assert_eq!(action("diagnose"), "python");
+    assert_eq!(action("pause-python"), "paused");
+    assert_eq!(action("restore"), "blocked");
+    f.put(&format!("{dir}/runtime/mapperctl.py"), b"managed");
+    f.put(&format!("{dir}/runtime/mapperctl"), b"native");
+    assert_eq!(action("restore"), "blocked");
+    fs::remove_file(f.p(&format!("{dir}/runtime/mapperctl"))).unwrap();
+    assert_eq!(action("restore"), "python");
+    assert_eq!(f.read(hook), python.as_bytes());
+    let lg = "/var/lib/webosbrew/init.d/inputhook";
+    let script = br#"output=$(luna-send -n 1 "luna://org.webosbrew.inputhook.service/start" '{}')"#;
+    f.put(lg, script);
+    assert_eq!(action("pause-both"), "paused");
+    fs::remove_file(f.p(&format!("{dir}/runtime/mapperctl.py"))).unwrap();
+    assert_eq!(action("restore"), "inputhook");
+    assert_eq!(f.read(lg), script);
+    assert!(!f.p(hook).exists());
+    assert_eq!(action("diagnose"), "inputhook");
+    assert_eq!(action("pause-inputhook"), "paused");
+    f.put(&format!("{dir}/runtime/mapperctl.py"), b"managed");
+    assert_eq!(action("restore"), "both");
+    assert_eq!(f.read(hook), python.as_bytes());
+    fs::remove_file(f.p(lg)).unwrap();
+    let native = format!(
+        "APP_DIR={dir}\nexec /bin/sh \"$APP_DIR/runtime/mapperctl.sh\" start >/dev/null 2>&1\n"
+    );
+    f.put(hook, native.as_bytes());
+    assert_eq!(action("pause-python"), "clear");
+    assert_eq!(f.read(hook), native.as_bytes());
+}
+
+#[cfg(unix)]
+#[test]
+fn shortcut_legacy_restores_interrupted_moves_without_diagnostic_writes() {
+    let _no_spawn = PROCESS_SPAWN.read().unwrap();
+    for phase in ["active", "linked", "mixed"] {
+        let f = Fixture::new();
+        let action = |s| {
+            shortcut_setting::setting(&f, s).unwrap()["button"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let src = "/var/lib/webosbrew/init.d";
+        let dst = "/var/lib/webosbrew/luma-shortcut/paused";
+        f.put("/proc/sys/kernel/random/boot_id", b"now");
+        f.put(
+            &format!("{src}/start_magic_mapper"),
+            b"/usr/bin/python3 -u /home/root/magic_mapper.py",
+        );
+        f.put(
+            &format!("{src}/inputhook"),
+            br#"output=$(luna-send -n 1 "luna://org.webosbrew.inputhook.service/start" '{}')"#,
+        );
+        assert_eq!(action("pause-both"), "paused");
+        let (a, b) = (
+            f.p(&format!("{src}/inputhook")),
+            f.p(&format!("{dst}/inputhook")),
+        );
+        fs::hard_link(&b, &a).unwrap();
+        if phase != "linked" {
+            fs::remove_file(&b).unwrap();
+        }
+        if phase == "active" {
+            fs::rename(
+                f.p(&format!("{dst}/start_magic_mapper")),
+                f.p(&format!("{src}/start_magic_mapper")),
+            )
+            .unwrap();
+        }
+        assert_eq!(action("diagnose"), "paused");
+        assert_eq!(action("status"), "blocked");
+        assert_eq!(b.exists(), phase == "linked");
+        assert!(a.exists());
+        assert_eq!(action("restore"), "both");
+        assert!(!b.exists());
+        assert!(a.exists());
+        assert_eq!(action("diagnose"), "both");
+    }
 }

@@ -1,20 +1,27 @@
 # Luma assets and references
 
-- `assets/mark.svg`, `assets/app-icon.svg`, and the Midnight/Slate/Prism SVG wallpapers:
+- `assets/mark.svg`, `assets/app-icon.svg`, and the Midnight SVG wallpaper:
   original Luma artwork, MIT. webOS supplies the app icon panel using `iconColor`.
-- `assets/wallpapers/dunes.jpg`: Unsplash photo `1509316785289-025f5b846b35`,
-  https://images.unsplash.com/photo-1509316785289-025f5b846b35, [Unsplash License](https://unsplash.com/license).
-- `assets/wallpapers/san-francisco.jpg`: Unsplash photo `1501594907352-04cda38ebc29`,
-  https://images.unsplash.com/photo-1501594907352-04cda38ebc29, Unsplash License.
-- `assets/wallpapers/summit.jpg`: Unsplash photo `1454496522488-7a8e488e8606`,
-  https://images.unsplash.com/photo-1454496522488-7a8e488e8606, Unsplash License.
-- `assets/wallpapers/forest.jpg`: Unsplash photo `1441974231531-c6227db76b6e`,
-  https://images.unsplash.com/photo-1441974231531-c6227db76b6e, Unsplash License.
-- `assets/wallpapers/yosemite.jpg`: [Tunnel View, Yosemite Valley, Yosemite NP](https://commons.wikimedia.org/wiki/File:Tunnel_View,_Yosemite_Valley,_Yosemite_NP_-_Diliff.jpg)
-  by David Iliff (Diliff), [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/).
-  Resized to a 2560px JPEG; generated wallpapers/thumbnails retain the source license.
-- `assets/wallpapers/northern-lights.jpg`: Unsplash photo `1531366936337-7c912a4589a7`,
-  https://images.unsplash.com/photo-1531366936337-7c912a4589a7, Unsplash License.
+- The What’s new guide uses native desktop captures in `assets/whats-new/`. `app-switcher.jpg`,
+  `quick-settings.jpg` and `advanced-settings.jpg` show Luma over a supplied ARTE screenshot,
+  dimmed and softened to distinguish the overlay. ARTE and the featured artwork belong to their
+  respective owners. `weather-forecast.jpg` shows the compact 2×2 widget rendered with
+  offline sample data from `tests/weather-timeline.mjs`.
+- The App Switcher previews in `docs/` use the former
+  [Dunes wallpaper](https://images.unsplash.com/photo-1509316785289-025f5b846b35)
+  ([Unsplash License](https://unsplash.com/license)). The 1120×630 full views show recent apps
+  with the clock (`docs/switcher-clock.jpg`) and Quick Settings with an input selected
+  (`docs/switcher-inputs.jpg`). `docs/switcher-rows.jpg` shows the input list above brightness
+  in detail. `docs/switcher-quick.jpg` shows brightness selected and `docs/switcher-picture.jpg`
+  shows the picture mode choices. `docs/switcher-animations.jpg` compares the three app animations.
+  `docs/switcher-advanced.jpg`, `docs/switcher-gaming.jpg`, `docs/switcher-sound.jpg`,
+  `docs/switcher-info.jpg` and `docs/switcher-calibration.jpg` show the native advanced panel
+  using desktop sample values. The panels take inspiration from
+  [webOS Quick Menu](https://github.com/Luciano-Gert/webos-quick-menu).
+  `chevron-down.svg`, `picture.svg`, `tone.svg`, `calibration.svg`, `frame-motion.svg`
+  and `info.svg` in `assets/ui-icons/` are original Luma artwork, MIT.
+  Third-party artwork and trademarks belong to their respective owners.
+  `assets/ui-icons/signature.svg` is the author's original signature, shared with Pfefferbreze.
 - Inter variable font (Latin, Latin Extended-A, Vietnamese + Cyrillic subset, `opsz` pinned at 14): Rasmus Andersson, SIL Open Font License 1.1, `assets/fonts/ofl.txt`.
 - Noto Sans SC: copyright 2014–2021 Adobe, SIL OFL 1.1. Source/license in `assets/fonts/`;
   `tools/font-assets.mjs` pins the Google Fonts revision and checksums. Generated regular/medium
@@ -22,17 +29,36 @@
 - Noto Sans KR: copyright 2014–2021 Adobe, SIL OFL 1.1 (same license text as Noto Sans SC,
   `assets/fonts/noto-ofl.txt`). Pinned the same way. Google Fonts ships Hangul only in this family,
   not in Noto Sans SC; generated Hangul-only regular/medium subsets are renamed Luma KR.
-- Lucide interface icons: exported standalone SVG sources in `assets/ui-icons/`, ISC license
-  bundled at `assets/licenses/lucide.txt`. The Luma upload icon and the small `luma-mark.svg` reuse
-  original project artwork under MIT. PlayStation/Apple TV input paths were supplied by the user;
-  the brand marks belong to Sony/Apple. Spotify/Kodi symbol treatments use the original native
+- Noto Sans Hebrew: copyright 2022 The Noto Project Authors, SIL OFL 1.1,
+  `assets/fonts/noto-hebrew-ofl.txt`. Pinned the same way. Inter has no Hebrew; generated
+  Hebrew-only regular/medium subsets (wdth pinned at 100) are renamed Luma HE.
+- Lucide interface icons (including the Back symbol shared with the paired remote):
+  exported standalone SVG sources in `assets/ui-icons/`, ISC license
+  bundled at `assets/licenses/lucide.txt`. The Luma upload icon, `tv-input.svg`, `wifi-off.svg` and
+  the small `luma-mark.svg` are original project artwork under MIT. PlayStation/Apple TV input paths were supplied by the user;
+  the brand marks belong to Sony/Apple. The Shield and Xbox input icons are the NVIDIA eye and Xbox logo from Simple
+  Icons (CC0); the marks belong to NVIDIA and Microsoft. The Steam input icon is from
+  [Simple Icons](https://github.com/simple-icons/simple-icons/blob/develop/icons/steam.svg)
+  (CC0); the mark belongs to Valve. The Switch and Switch 2 input icons are the
+  Wikimedia Commons logo files `Nintendo_Switch_Logo.svg` and
+  `Nintendo_Switch_2_logo_transparent_black.svg`, recoloured to `currentColor`; the marks belong to
+  Nintendo. Spotify/Kodi symbol treatments use the original native
   artwork. Logos identify third-party apps; Luma is unaffiliated with their owners.
 - SDL-webOS 2.30.12 (`release-2.30.12-webos.5`, standard SDL ABI), zlib license.
   `tools/webos-runtime.mjs` records archive/library SHA-256. Notice at `assets/licenses/sdl2.txt`.
 - QR Code generator (`qrcodegen`): Project Nayuki, MIT; `assets/licenses/qrcodegen.txt`.
 - Local interface discovery (`if-addrs`): MaidSafe.net limited and messense, MIT;
   `assets/licenses/if-addrs.txt`.
-- `assets/ui-icons/upload.svg` and `assets/wallpaper-upload/`: original Luma artwork/UI, MIT.
+- `assets/ui-icons/upload.svg`, `assets/ui-icons/input-disk.svg` and `assets/wallpaper-upload/`: original Luma artwork/UI, MIT.
+- `assets/ui-icons/bell.svg`, `assets/ui-icons/volume.svg` and the synthesized UI cues in
+  `src/feedback.rs`: original Luma artwork/audio, MIT. No Apple/tvOS sound recordings are included.
+- `assets/ui-icons/market-up.svg` and `market-down.svg`: original Luma direction arrows, MIT.
+- `assets/ui-icons/slide-card.svg`: original Luma App Switcher animation icon, MIT.
+- Weather icon choices retain separate asset licenses: Breezy Weather (LGPL-3.0-only with
+  upstream additional terms), Lucide (ISC/MIT), KickstandApps WeatherIcons (SIL OFL 1.1), and
+  kuankuan2007/weather-icon (MPL-2.0). See `assets/weather/README.md` for pinned sources,
+  adaptations, copyright notices and the included editable source artwork. No Icons8 assets are bundled.
+- `assets/attributions.txt` is the offline, read-only text shown in System → Attributions.
 
 The bundled icon/logo SVG sources are compiled into derived `.lvec` triangles with the same
 source licenses. Apple TV, Disney+, Prime Video and Das Erste retain the white display treatment.
@@ -41,6 +67,20 @@ CC BY-SA attribution. Source licence notices and this document travel inside the
 
 Generated `.build/assets/thumbnails/` are cropped/resized derivatives of the same wallpaper
 sources. Original sources remain in `assets/`; no artwork service is contacted on the TV.
+Generated `wallpapers/*.glass.png` files are lossless two-level filtered derivatives of
+the final wallpapers, prepared offline for Liquid Glass and covered by the same licenses.
+
+## Signal and sound marks
+
+The `assets/ui-icons/format-*.svg` sources include upstream URLs and original SHA-256 hashes.
+The switcher compiles them offline and draws the original paths with white or dark ink.
+
+- [4K](https://github.com/phosphor-icons/core/blob/2b75f3ad12b420c9504ef05df8d2564a28f8500e/assets/regular/four-k.svg): Phosphor Icons, MIT (`assets/licenses/phosphor.txt`), viewport cropped.
+- [HDR](https://github.com/tabler/tabler-icons/blob/8274fc637765c4219ff3c33bbba3a316d6fd7a3c/icons/outline/hdr.svg): Tabler Icons by Paweł Kuna, MIT (`assets/licenses/tabler.txt`), cropped viewport and 1.5 stroke.
+- [HDR10](<https://commons.wikimedia.org/wiki/File:HDR_10_logo_(black).svg>) and [HDR10+](<https://commons.wikimedia.org/wiki/File:HDR_10_plus_logo_(black).svg>): SVGs by Premeditated, PD-textlogo.
+- [Dolby Vision](<https://commons.wikimedia.org/wiki/File:Dolby_Vision_(logo).svg>) and [Dolby Atmos](<https://commons.wikimedia.org/wiki/File:Dolby_Atmos_(logo).svg>): Dolby Laboratories, PD-textlogo.
+
+The marks identify formats or controls. Trademarks remain with their owners. No endorsement or certification is implied.
 
 ## Brand SVGs
 
@@ -104,8 +144,8 @@ to compiled `.lvec` derivatives.
 ### Live TV and browser cards
 
 `live-tv.svg` and `browser.svg` are original Luma artwork, MIT. Both share a blue/cyan material
-with a light rim and white details. Live TV uses a rounded display, play symbol and live
-indicator. Browser uses a globe with a navigation pointer. The gradients and highlights are vector
+with a light rim and white details. Live TV uses a centered rounded display without a stand,
+with a play symbol and live indicator. Browser uses a globe with a navigation pointer. The gradients and highlights are vector
 geometry, with no embedded images, runtime fonts, filters or raster effects. Each utility card
 uses its native app's exact ID.
 

@@ -9,6 +9,7 @@ use std::collections::HashSet;
 pub const REFRESH_SECONDS: i64 = 15 * 60;
 pub const MAX_CACHE_AGE: i64 = 6 * 60 * 60;
 const RETRY_SECONDS: i64 = 5 * 60;
+const INITIAL_RETRY_SECONDS: [i64; 5] = [10, 20, 30, 60, 120];
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Location {
@@ -23,21 +24,17 @@ impl Location {
         let latitude = value.get("latitude")?.as_f64()?;
         let longitude = value.get("longitude")?.as_f64()?;
         let name = label(value.get("name"));
-        if name.is_empty()
-            || !latitude.is_finite()
-            || !longitude.is_finite()
-            || latitude.abs() > 90.
-            || longitude.abs() > 180.
-        {
-            return None;
-        }
-        Some(Self {
+        let place = Self {
             name,
             region: label(value.get("region").or_else(|| value.get("admin1"))),
             country: label(value.get("country")),
             latitude,
             longitude,
-        })
+        };
+        (!place.name.is_empty() && place.valid_coordinates()).then_some(place)
+    }
+    pub fn valid_coordinates(&self) -> bool {
+        self.latitude.abs() <= 90. && self.longitude.abs() <= 180.
     }
     pub fn key(&self) -> String {
         format!(
@@ -132,18 +129,31 @@ impl Reading {
             && self.code <= 99
     }
 }
+pub(crate) fn parse_weather_code(value: &Value) -> Option<u8> {
+    value
+        .as_f64()
+        .filter(|n| n.fract() == 0. && (0.0..=99.0).contains(n))
+        .map(|n| n as u8)
+}
+
+pub(crate) fn parse_day(value: &Value) -> Option<bool> {
+    match value.as_f64()? {
+        0. => Some(false),
+        1. => Some(true),
+        _ => None,
+    }
+}
+
 pub fn parse_reading(value: &Value) -> Result<Reading, String> {
     let current = &value["current"];
     let temperature = current["temperature_2m"].as_f64();
-    let code = current["weather_code"]
-        .as_f64()
-        .filter(|n| n.fract() == 0. && (0.0..=99.0).contains(n));
-    let day = current["is_day"].as_f64().filter(|n| *n == 0. || *n == 1.);
-    if let (Some(temperature), Some(code), Some(day)) = (temperature, code, day) {
+    let code = parse_weather_code(&current["weather_code"]);
+    let day = parse_day(&current["is_day"]);
+    if let (Some(temperature), Some(code), Some(is_day)) = (temperature, code, day) {
         let reading = Reading {
             temperature,
-            code: code as u8,
-            is_day: day == 1.,
+            code,
+            is_day,
         };
         if reading.valid() {
             return Ok(reading);
@@ -189,10 +199,16 @@ pub struct Condition {
     pub icon: &'static str,
 }
 pub fn condition(reading: Reading) -> Condition {
-    let (key, icon) = match reading.code {
-        0 if reading.is_day => ("clearSkies", "sun"),
+    condition_for_code(reading.code, reading.is_day)
+}
+
+pub(crate) fn condition_for_code(code: u8, is_day: bool) -> Condition {
+    let (key, icon) = match code {
+        0 if is_day => ("clearSkies", "sun"),
         0 => ("clearNight", "moon"),
+        1 if !is_day => ("mostlyClear", "partly-cloudy-night"),
         1 => ("mostlyClear", "partly-cloudy"),
+        2 if !is_day => ("partlyCloudy", "partly-cloudy-night"),
         2 => ("partlyCloudy", "partly-cloudy"),
         3 => ("overcast", "cloud"),
         45 | 48 => ("fog", "fog"),
@@ -216,12 +232,21 @@ pub enum Command {
         id: u64,
         location: Location,
     },
+    Extended {
+        id: u64,
+        location: Location,
+    },
     Persist(Cache),
     ClearCache,
+    ClearWidgetCache(u8),
 }
 
 #[derive(Default, Serialize)]
 pub struct Weather {
+    #[serde(skip)]
+    extended: bool,
+    #[serde(skip)]
+    pub details: Option<std::sync::Arc<Value>>,
     pub query: String,
     pub results: Vec<Location>,
     pub searching: bool,
@@ -239,6 +264,8 @@ pub struct Weather {
     pending: Option<(u64, String)>,
     #[serde(skip)]
     next_fetch: i64,
+    #[serde(skip)]
+    initial_failures: usize,
     #[serde(skip)]
     active_home: bool,
 }
@@ -297,10 +324,12 @@ impl Weather {
         true
     }
     pub fn invalidate_forecast(&mut self) {
+        self.details = None;
         self.forecast_id += 1;
         self.pending = None;
         self.active_key = None;
         self.next_fetch = 0;
+        self.initial_failures = 0;
         self.loading = false;
         self.failed = false;
     }
@@ -321,6 +350,47 @@ impl Weather {
         home_visible: bool,
         now: i64,
     ) -> (Option<Command>, bool) {
+        let kind = crate::model::HomeWidget::Weather;
+        let mut config = preferences.weather_settings(kind);
+        config.enabled |= crate::widgets::subscribed(preferences, kind);
+        self.set_extended(crate::widgets::extended(preferences, kind));
+        self.sync_widget(&config, home_visible, now)
+    }
+
+    pub fn set_extended(&mut self, enabled: bool) {
+        if self.extended != enabled {
+            self.invalidate_forecast();
+            self.extended = enabled;
+        }
+    }
+
+    pub fn accept_response(
+        &mut self,
+        id: u64,
+        key: &str,
+        result: Result<(Reading, Value), String>,
+        now: i64,
+    ) -> (bool, Option<Command>) {
+        let mut details = None;
+        let reading = result.map(|(reading, data)| {
+            if self.extended {
+                details = Some(std::sync::Arc::new(data));
+            }
+            reading
+        });
+        let accepted = self.accept_forecast(id, key, reading, now);
+        if accepted.1.is_some() {
+            self.details = details;
+        }
+        accepted
+    }
+
+    pub fn sync_widget(
+        &mut self,
+        config: &crate::model::WeatherWidgetSettings,
+        home_visible: bool,
+        now: i64,
+    ) -> (Option<Command>, bool) {
         let before = (
             self.loading,
             self.failed,
@@ -333,24 +403,26 @@ impl Weather {
         {
             self.cache = None;
         }
-        let key = preferences.weather_location.as_ref().map(Location::key);
+        let key = config.location.as_ref().map(Location::key);
         if self.active_key != key {
             self.invalidate_forecast();
             self.active_key = key.clone();
         }
-        let active = preferences.show_weather && home_visible && key.is_some();
+        let active = config.enabled && home_visible && key.is_some();
         if active && !self.active_home {
             self.next_fetch = 0;
         }
         self.active_home = active;
         let mut command = None;
-        if !preferences.show_weather || !home_visible || key.is_none() {
+        if !config.enabled || !home_visible || key.is_none() {
             if self.pending.take().is_some() {
                 self.forecast_id += 1;
             }
             self.loading = false;
         } else if let Some(cache) = self.cache.as_ref().filter(|c| {
-            Some(&c.key) == key.as_ref() && c.age(now).is_some_and(|age| age < REFRESH_SECONDS)
+            (!self.extended || self.details.is_some())
+                && Some(&c.key) == key.as_ref()
+                && c.age(now).is_some_and(|age| age < REFRESH_SECONDS)
         }) {
             self.loading = false;
             self.failed = false;
@@ -362,13 +434,14 @@ impl Weather {
                 .cache
                 .as_ref()
                 .is_none_or(|cache| Some(&cache.key) != key.as_ref());
-            command = preferences
-                .weather_location
-                .clone()
-                .map(|location| Command::Forecast {
-                    id: self.forecast_id,
-                    location,
-                });
+            command = config.location.clone().map(|location| {
+                let id = self.forecast_id;
+                if self.extended {
+                    Command::Extended { id, location }
+                } else {
+                    Command::Forecast { id, location }
+                }
+            });
         }
         if active && self.pending.is_some() {
             self.loading = self
@@ -409,12 +482,12 @@ impl Weather {
                 };
                 self.cache = Some(cache.clone());
                 self.failed = false;
+                self.initial_failures = 0;
                 self.next_fetch = now + REFRESH_SECONDS;
                 (true, Some(Command::Persist(cache)))
             }
             _ => {
                 self.failed = true;
-                self.next_fetch = now + RETRY_SECONDS;
                 if self
                     .cache
                     .as_ref()
@@ -422,6 +495,19 @@ impl Weather {
                 {
                     self.cache = None;
                 }
+                let usable_cache = self.cache.as_ref().is_some_and(|cache| cache.key == key);
+                let delay = if usable_cache {
+                    RETRY_SECONDS
+                } else {
+                    let delay = INITIAL_RETRY_SECONDS
+                        .get(self.initial_failures)
+                        .copied()
+                        .unwrap_or(RETRY_SECONDS);
+                    self.initial_failures =
+                        (self.initial_failures + 1).min(INITIAL_RETRY_SECONDS.len());
+                    delay
+                };
+                self.next_fetch = now.saturating_add(delay);
                 (true, None)
             }
         }
